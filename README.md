@@ -1,0 +1,177 @@
+# PhoneBox CYD
+
+The [PhoneBox](https://github.com/ersinkoc/phonebox) panel on a ~$15 **ESP32 "Cheap Yellow Display"**
+(ESP32-2432S028R, 2.8" 320×240 touchscreen). Same data as the phone, over USB, no Wi-Fi.
+
+An unofficial add-on: it is not part of PhoneBox and is not maintained by its author.
+
+| | |
+|---|---|
+| ![Home](docs/screenshots/0-home.png) | ![AI quotas](docs/screenshots/1-quotas.png) |
+| ![Sessions and GitHub](docs/screenshots/2-sessions.png) | ![System](docs/screenshots/3-system.png) |
+| ![Processes](docs/screenshots/4-processes.png) | ![Shortcuts](docs/screenshots/5-shortcuts.png) |
+| ![Music](docs/screenshots/6-music.png) | |
+
+*Screenshots taken from the display itself, with the bridge's `--demo` data.*
+
+```
+PhoneBox agent (127.0.0.1:8765) ──HTTP──▶ bridge (Python) ──USB serial──▶ CYD (LVGL)
+                ▲                           │      ▲                           │
+                └──── media, volume, ◀──────┘      └──── touches: play/pause, ─┘
+                      shortcuts                          volume, shortcuts, sort
+Open-Meteo (the city set in PhoneBox) ──▶ bridge
+```
+
+A small Python bridge runs next to the PhoneBox agent, reads the same local API the panel uses and sends it to the
+display as JSON lines over the USB cable. The display has no network access and needs no setup.
+
+## Pages
+
+Seven fixed pages, swiped left and right like on the phone. The firmware does not follow the layout you set up in
+PhoneBox: each page is drawn for 320×240.
+
+1. **Home**: link state and Claude usage, clock, date, weather, now playing with prev/play/next, CPU/GPU/RAM/network
+   tiles with sparklines.
+2. **AI quotas**: Claude limits as rings, reset time and an "at this pace" projection (rotates when there are more
+   than two limits).
+3. **Sessions + GitHub**: Claude Code sessions with status and time; review requests and your pull requests.
+4. **System**: CPU and GPU with charts and temperatures, RAM/swap/disk, network chart with ping.
+5. **Processes**: the 12 heaviest process groups, sorted by CPU or RAM (buttons top right).
+6. **Shortcuts**: your PhoneBox shortcuts (first 12) in their colors; a tap runs one on the PC. A green dot marks a
+   toggle that is on.
+7. **Music**: big now-playing card, volume slider and mute, clock, 5-day forecast.
+
+Text is in **English** or **Italian**: the bridge follows PhoneBox's display language, then the system locale, and
+`--lang=en|it` overrides both. Other languages fall back to English.
+
+## What you need
+
+- An **ESP32-2432S028R** with the ILI9341 panel. Developed and tested on the "2USB" version (micro-USB + USB-C).
+  Single-USB boards usually need a different display driver: see the comment in `platformio.ini`.
+- [PhoneBox](https://github.com/ersinkoc/phonebox) running on the same PC. Tested with **PhoneBox 0.11.0**.
+- Python 3 with `pyserial`. The bridge is plain Python and should run on macOS and Windows too, but it has only
+  been tested on Linux.
+
+## Install
+
+### 1. Flash the firmware
+
+Prebuilt image (from the Releases page), written at offset 0:
+
+```sh
+pip install esptool
+esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 921600 write_flash 0x0 phonebox-cyd-1.1.0-merged.bin
+```
+
+(on Windows the port is `COM5` or similar; on macOS `/dev/cu.usbserial-*`).
+
+Or build it yourself with [PlatformIO](https://platformio.org/):
+
+```sh
+pio run -t upload
+```
+
+### 2. Run the bridge
+
+Linux, as a systemd user service started with PhoneBox's own:
+
+```sh
+sudo apt install python3-serial      # or: pip install --user pyserial
+./install.sh                         # ./install.sh uninstall removes it
+journalctl --user -u phonebox-cyd -f
+```
+
+You need to be in the `dialout` group to open the serial port (`sudo usermod -aG dialout $USER`, then log in
+again).
+
+Anywhere else, run it directly:
+
+```sh
+python3 bridge/phonebox_cyd_bridge.py              # finds the board's CH340/CP2102 USB serial by itself
+python3 bridge/phonebox_cyd_bridge.py --port COM5  # or name the port
+```
+
+Options: `--lang=en|it`, `--port`, `--config` (PhoneBox's `config.json`, found by default on Linux, macOS and
+Windows), `--agent` (default `http://127.0.0.1:8765`), `--ctl-port`, `--demo`. For the systemd service put them in a
+drop-in: `systemctl --user edit phonebox-cyd`, then
+
+```ini
+[Service]
+Environment="PHONEBOX_CYD_ARGS=--lang=it --port=/dev/ttyUSB1"
+```
+
+Only one program can hold the serial port: stop the bridge (`systemctl --user stop phonebox-cyd`) before flashing.
+
+### Try it without PhoneBox
+
+`--demo` sends made-up data (the screenshots above), so you can check the display before installing anything else.
+
+## Touch calibration
+
+Most boards work with the built-in values. If taps land in the wrong place, hold the screen while the board
+starts ("hold the screen to calibrate touch") and tap the three red crosses, or open `http://127.0.0.1:8781/cal`.
+The calibration is stored on the board.
+
+## Local control port
+
+The bridge listens on `127.0.0.1:8781` only, for testing and diagnostics:
+
+| URL | Does |
+|---|---|
+| `/shot` | PNG of the screen (also saved as `/tmp/cyd_shot.png`) |
+| `/page?n=3` | go to page 3 (0 = Home) |
+| `/tap?x=..&y=..[&x2=..&y2=..&ms=..]` | simulated touch; with `x2`/`y2` it becomes a drag |
+| `/ping` | firmware version and free memory |
+| `/cal` | start touch calibration |
+| `/bl?v=0..255` | backlight |
+| `/gamma?n=0..2` | panel gamma preset, stored on the board (default 1, the standard ILI9341 curve) |
+| `/toast?m=text` | short message over the page |
+
+## Privacy
+
+- The display talks only to the bridge, over USB.
+- The bridge talks to the PhoneBox agent on `127.0.0.1` and, every 10 minutes, asks
+  [Open-Meteo](https://open-meteo.com/) for the weather at the coordinates set in PhoneBox's weather settings (as the
+  PhoneBox panel itself does). Nothing else leaves the PC.
+- Commands from the display are limited to media keys, volume, mute and running shortcuts that exist in your
+  PhoneBox settings.
+
+## How it works
+
+- **Protocol**: one JSON line per message at 460800 baud. PC → display: `st` (state, every second), `q` quotas,
+  `wk` sessions and GitHub, `pr` processes (only while that page is open), `wx` weather, `sc` shortcuts, `lang`.
+  Display → PC: `hello`, `page`, `media`, `vol`, `mute`, `run`, `sort`, `touch`, `log`.
+- **Agent API**: the bridge uses the agent's local endpoints (`/api/state`, `/api/quotas`, `/api/work`,
+  `/api/procs`, `/api/media/*`, `/api/volume`, `/api/run/*`). They are internal to PhoneBox and may change between
+  versions. The agent answers requests from `127.0.0.1` without a key, so the bridge must run on the same PC.
+- **Screenshots**: reading the panel's memory back is unreliable on this board, so `/shot` forces LVGL to redraw
+  everything and copies each block it sends to the panel over the serial port.
+- **Colors**: `PALETTE_VIVID 1` in `src/ui.cpp` uses saturated accents and a pure black background, because the
+  CYD's TN panel washes colors out. `0` gives the exact colors of the PhoneBox panel theme.
+- Setting the volume from the slider unmutes, as on the phone.
+
+## Development
+
+| Path | What |
+|---|---|
+| `src/main.cpp` | display, touch and calibration, serial protocol, screenshots |
+| `src/ui.cpp` | the seven LVGL pages and their updates |
+| `src/i18n.cpp` | English and Italian text |
+| `src/fonts/` | Roboto + Font Awesome icons, generated by `tools/gen_fonts.sh` |
+| `include/lv_conf.h` | LVGL 8.3 configuration |
+| `bridge/phonebox_cyd_bridge.py` | the bridge (standard library + `pyserial`) |
+| `tests/` | bridge tests (no hardware needed) |
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install pyserial pytest mypy types-pyserial
+.venv/bin/pytest -q tests && .venv/bin/mypy bridge/phonebox_cyd_bridge.py tests/test_bridge.py
+pio run
+```
+
+Adding a language: a column in `src/i18n.cpp` and an entry in `TEXT` and `WMO` in the bridge. Characters outside
+Latin-1 also need the font ranges in `tools/gen_fonts.sh`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Fonts and libraries keep their own licenses: see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

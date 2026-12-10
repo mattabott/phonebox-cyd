@@ -1,0 +1,15 @@
+# Template: install.sh fills in @PYTHON@ and @BRIDGE@ and installs it as a systemd user service.
+# Extra bridge options (e.g. --lang=it --port=/dev/ttyUSB1) go in a drop-in:
+#   systemctl --user edit phonebox-cyd   ->   [Service]  Environment="PHONEBOX_CYD_ARGS=--lang=it"
+[Unit]
+Description=PhoneBox -> ESP32 CYD bridge (the PhoneBox panel on a USB display)
+After=phonebox.service
+Wants=phonebox.service
+
+[Service]
+ExecStart=@PYTHON@ "@BRIDGE@" $PHONEBOX_CYD_ARGS
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
