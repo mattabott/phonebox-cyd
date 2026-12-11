@@ -3,7 +3,8 @@
 The [PhoneBox](https://github.com/ersinkoc/phonebox) panel on a ~$15 **ESP32 "Cheap Yellow Display"**
 (ESP32-2432S028R, 2.8" 320×240 touchscreen). Same data as the phone, over USB, no Wi-Fi.
 
-An unofficial add-on: it is not part of PhoneBox and is not maintained by its author.
+An unofficial add-on: it is not part of PhoneBox and is not maintained by its author. It is listed among PhoneBox's
+[community add-ons](https://github.com/ersinkoc/phonebox#community-add-ons).
 
 | | |
 |---|---|
