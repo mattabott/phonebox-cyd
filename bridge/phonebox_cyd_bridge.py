@@ -113,6 +113,18 @@ WMO = {
 }
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def loopback_url(url):
+    """--agent must point at this PC: the bridge sends shortcut ids and media commands there, and the agent only
+    answers keyless requests from 127.0.0.1 anyway."""
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or u.hostname not in LOOPBACK_HOSTS:
+        raise argparse.ArgumentTypeError(f"{url!r}: the agent address must be on this PC (127.0.0.1, localhost or ::1)")
+    return url
+
+
 def pick_lang(requested, config_lang, env=None):
     """--lang wins; then PhoneBox's display language; then the system locale. Anything else is English."""
     env = os.environ if env is None else env
@@ -332,6 +344,7 @@ class Bridge:
         self.weather_at = 0
         self.weather_sent = 0
         self.weather_key = None
+        self.weather_raw = None
         self.shortcuts = []
         self.config_mtime = 0
         self.shortcuts_sent = 0
@@ -512,17 +525,19 @@ class Bridge:
             with open(self.config_path, encoding="utf-8") as f:
                 cfg = json.load(f)
         self.shortcuts_sent = time.time()
-        if mt != self.config_mtime:
-            self.weather_msg = None  # the city may have changed
         self.config_mtime = mt
         lang = pick_lang(getattr(self.args, "lang", "auto"), (cfg.get("display") or {}).get("language"))
-        if lang != self.lang:
-            self.lang = lang
-            self.weather_msg = None
-        self.send({"t": "lang", "l": self.lang})
+        self.send({"t": "lang", "l": lang})
         self.shortcuts = cfg.get("shortcuts") or []
         w = cfg.get("weather") or {}
-        self.weather_key = (w.get("city"), w.get("lat"), w.get("lon"), w.get("unit"))
+        key = (w.get("city"), w.get("lat"), w.get("lon"), w.get("unit"))
+        if key != self.weather_key:  # new place or unit: ask Open-Meteo again (nothing else triggers an early request)
+            self.weather_key, self.weather_msg, self.weather_raw = key, None, None
+        if lang != self.lang:
+            self.lang = lang
+            if self.weather_raw:  # same forecast, new language: no new request
+                self.weather_msg = self.weather_from(self.weather_raw, key[0])
+                self.weather_sent = 0
         return {"t": "sc", "s": [{"id": s.get("id"), "l": s.get("label") or s.get("id"), "c": s.get("color") or "#20292d",
                                   "i": shortcut_icon(s)} for s in self.shortcuts[:12]]}
 
@@ -676,6 +691,7 @@ class Bridge:
             data = {"current": {"temperature_2m": 18.4, "apparent_temperature": 17.1, "weather_code": 2, "is_day": 1},
                     "daily": {"time": dates, "weather_code": [2, 61, 3, 0, 1],
                               "temperature_2m_max": [21, 17, 19, 24, 23], "temperature_2m_min": [11, 10, 9, 12, 13]}}
+            self.weather_raw = data
             return self.weather_from(data, city)
         q = urllib.parse.urlencode({
             "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 5,
@@ -686,7 +702,9 @@ class Bridge:
         req = urllib.request.Request("https://api.open-meteo.com/v1/forecast?" + q,
                                      headers={"User-Agent": "phonebox-cyd-bridge"})
         with urllib.request.urlopen(req, timeout=10) as r:
-            return self.weather_from(json.loads(r.read().decode()), city)
+            data = json.loads(r.read().decode())
+        self.weather_raw = data
+        return self.weather_from(data, city)
 
     # ---------------- main loop
     def due(self, key, every):
@@ -818,7 +836,8 @@ def main():
     ap.add_argument("--port", default="auto",
                     help="serial port of the CYD, e.g. /dev/ttyUSB0 or COM5 (default: the first CH340/CP2102 found)")
     ap.add_argument("--baud", type=int, default=460800)
-    ap.add_argument("--agent", default="http://127.0.0.1:8765", help="PhoneBox agent's local address")
+    ap.add_argument("--agent", default="http://127.0.0.1:8765", type=loopback_url,
+                    help="PhoneBox agent's address on this PC (default: %(default)s)")
     ap.add_argument("--config", default=DEFAULT_CONFIG, help="PhoneBox config.json (shortcuts, weather, language)")
     ap.add_argument("--lang", default="auto", choices=("auto",) + LANGS,
                     help="display language; auto = PhoneBox's language, then the system locale")

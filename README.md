@@ -92,7 +92,7 @@ python3 bridge/phonebox_cyd_bridge.py --port COM5  # or name the port
 ```
 
 Options: `--lang=en|it`, `--port`, `--config` (PhoneBox's `config.json`, found by default on Linux, macOS and
-Windows), `--agent` (default `http://127.0.0.1:8765`), `--ctl-port`, `--demo`. For the systemd service put them in a
+Windows), `--agent` (default `http://127.0.0.1:8765`, this PC only), `--ctl-port`, `--demo`. For the systemd service put them in a
 drop-in: `systemctl --user edit phonebox-cyd`, then
 
 ```ini
@@ -130,9 +130,14 @@ The bridge listens on `127.0.0.1:8781` only, for testing and diagnostics:
 ## Privacy
 
 - The display talks only to the bridge, over USB.
-- The bridge talks to the PhoneBox agent on `127.0.0.1` and, every 10 minutes, asks
-  [Open-Meteo](https://open-meteo.com/) for the weather at the coordinates set in PhoneBox's weather settings (as the
-  PhoneBox panel itself does). Nothing else leaves the PC.
+- The bridge talks to the PhoneBox agent on this PC: `--agent` accepts only `127.0.0.1`, `localhost` or `::1`.
+- It reads PhoneBox's `config.json` directly and uses only the shortcuts, the weather location and the language
+  from it. That file also holds your integration keys: the bridge does not read or send them.
+- It asks [Open-Meteo](https://open-meteo.com/) for the weather at the coordinates set in PhoneBox's weather
+  settings (as the PhoneBox panel itself does): every 10 minutes, a minute later after a failed request, and right
+  away when you change the weather location. Nothing else leaves the PC.
+- It opens a control port on `127.0.0.1:8781` (see above): taps, toasts, backlight and screenshots of the display,
+  for programs on this PC only.
 - Commands from the display are limited to media keys, volume, mute and running shortcuts that exist in your
   PhoneBox settings.
 

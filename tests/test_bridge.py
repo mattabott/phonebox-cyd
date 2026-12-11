@@ -241,3 +241,45 @@ def test_rgb565_and_png(tmp_path):
     assert png.startswith(b"\x89PNG") and (tmp_path / "x.png").read_bytes() == png
     idat = png[png.index(b"IDAT") + 4:png.index(b"IEND") - 8]
     assert zlib.decompress(idat) == b"\x00" + rgb[:6] + b"\x00" + rgb[6:]
+
+
+# ---------------------------------------------------------------- what leaves the PC
+def test_agent_must_be_local():
+    import argparse
+    import pytest
+    for ok in ("http://127.0.0.1:8765", "http://localhost:8765/", "http://[::1]:8765"):
+        assert b.loopback_url(ok) == ok
+    for bad in ("http://192.168.1.10:8765", "http://example.com", "file:///etc/passwd", "127.0.0.1:8765"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            b.loopback_url(bad)
+
+
+WEATHER_DATA = {"current": {"temperature_2m": 12.3, "apparent_temperature": 10.9, "weather_code": 61, "is_day": 1},
+                "daily": {"time": ["2026-12-10"], "weather_code": [61],
+                          "temperature_2m_max": [14], "temperature_2m_min": [6]}}
+
+
+def test_settings_change_refetches_weather_only_for_a_new_place(tmp_path):
+    cfg = tmp_path / "config.json"
+
+    def write(lang, lat, mtime):
+        cfg.write_text(json.dumps({"display": {"language": lang}, "shortcuts": [],
+                                   "weather": {"city": "Rome", "lat": lat, "lon": 12.5, "unit": "celsius"}}))
+        import os
+        os.utime(cfg, (mtime, mtime))
+
+    br = make_bridge({}, lang="auto", config=str(cfg))
+    br.ser = SentLog()
+    write("en", 41.9, 1000)
+    br.load_config()
+    br.weather_raw = WEATHER_DATA                       # as after a successful request
+    br.weather_msg = br.weather_from(WEATHER_DATA, "Rome")
+    write("en", 41.9, 2000)                             # another setting changed: keep the forecast
+    br.load_config()
+    assert br.weather_msg is not None and br.weather_msg["c"] == "Light rain"
+    write("it", 41.9, 3000)                             # new language: translated, no new request
+    br.load_config()
+    assert br.weather_msg is not None and br.weather_msg["c"] == "Pioggia debole" and br.weather_raw
+    write("it", 45.4, 4000)                             # new place: ask again
+    br.load_config()
+    assert br.weather_msg is None and br.weather_raw is None
