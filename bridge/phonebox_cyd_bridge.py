@@ -67,7 +67,8 @@ def default_computers_path():
 
 
 DEFAULT_COMPUTERS = default_computers_path()
-MAX_COMPUTERS = 6  # this PC + 5 paired ones: what the display's picker shows
+MAX_COMPUTERS = 6
+PANEL_KEY = "cyd-computers"  # the pushed value the phone panel's page "Computers" reads  # this PC + 5 paired ones: what the display's picker shows
 PROCS_PAGE = 4
 QUOTAS_PAGE = 1
 
@@ -307,6 +308,13 @@ class Agent:
                 return r.status
         except urllib.error.HTTPError as e:
             return e.code
+
+    def push(self, key, obj, ttl=20, timeout=3):
+        """A value for the phone panel (PhoneBox's push API); it disappears after `ttl` seconds without a new one."""
+        req = urllib.request.Request(f"{self.base}/api/push/{key}?ttl={ttl}", data=json.dumps(obj).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status
 
 
 # ------------------------------------------------------------------ other computers (PhoneBox's Wi-Fi port)
@@ -603,6 +611,8 @@ class Bridge:
         self.pcs_sent = 0
         self.pcs_sig = None
         self.all_sent = 0.0
+        self.panel_sent = 0.0
+        self.panel_failed = False
         self.remote_sc_sig = None
         self.load_pcs()
         self.lang = pick_lang(getattr(args, "lang", "auto"), None)
@@ -697,8 +707,8 @@ class Bridge:
     def poll_pc(self, i):
         """One reading of a computer not on screen (the main loop reads the one on screen): its values for the page with
         every computer, whether it answers, and its Claude usage at most every 30 s."""
-        if i == self.active or not 0 <= i < len(self.pcs):
-            return
+        if (i == self.active and self.ser is not None) or not 0 <= i < len(self.pcs):
+            return  # with the display plugged in, its main loop reads the computer on screen
         pc = self.pcs[i]
         try:
             pc["sum"] = summarize_state(pc["agent"].get("/api/state", timeout=1.5))
@@ -727,9 +737,11 @@ class Bridge:
             self.send(msg)
 
     def all_loop(self):
-        """Background: the values of every computer reach the display even while the main loop waits on a slow one."""
+        """Background: the values of every computer reach the display (and the phone panel) even while the main loop
+        waits on a slow one or the display is unplugged."""
         while True:
             self.all_tick()
+            self.panel_tick()
             time.sleep(0.5)
 
     def msg_all(self, force=False):
@@ -745,6 +757,36 @@ class Bridge:
             rows.append(row)
         self.all_sent = time.time()
         return {"t": "all", "l": rows}
+
+    # ---------------- the phone panel
+    def msg_panel(self):
+        """Every computer for the PhoneBox page "Computers" (panel/computers.html), with 2+ computers."""
+        if len(self.pcs) < 2 or self.demo or getattr(self.args, "no_panel", False):
+            return None
+        rows = []
+        for i, pc in enumerate(self.pcs):
+            via = "USB" if not pc["remote"] else (pc.get("via") or getattr(pc["agent"], "via", "") or "")
+            ok = 1 if pc["ok"] else 0 if pc["ok"] is False else 2
+            row = {"name": pc["name"], "via": via, "ok": ok, "active": i == self.active}
+            if ok == 1 and pc.get("sum"):
+                row.update(pc["sum"], cl=pc.get("cl"))
+            rows.append(row)
+        return {"v": 1, "pcs": rows}
+
+    def panel_tick(self):
+        if time.time() - self.panel_sent < 2:
+            return
+        msg = self.msg_panel()
+        if not msg:
+            return
+        self.panel_sent = time.time()
+        try:
+            self.pcs[0]["agent"].push(PANEL_KEY, msg, ttl=20)
+            self.panel_failed = False
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            if not self.panel_failed:
+                log("phone panel: could not push to this PC's agent:", e)
+            self.panel_failed = True
 
     # ---------------- serial
     def find_port(self):
@@ -1364,6 +1406,8 @@ def main(argv=None):
     ap.add_argument("--ctl-port", type=int, default=8781, help="local control port (127.0.0.1 only)")
     ap.add_argument("--shot-dir", default="/tmp", help="where /shot also saves cyd_shot.png")
     ap.add_argument("--demo", action="store_true", help="made-up data, no PhoneBox needed (for screenshots)")
+    ap.add_argument("--no-panel", action="store_true",
+                    help="don't push every computer to this PC's PhoneBox for the phone panel's page")
     sub = ap.add_subparsers(dest="cmd", metavar="{pair,list,forget,rename}")
     p = sub.add_parser("pair", help="pair another computer from its Wi-Fi pairing link")
     p.add_argument("link", help="the link of its \"Pair a phone over Wi-Fi\" window (quote it: it contains & and #)")

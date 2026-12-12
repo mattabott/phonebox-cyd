@@ -16,6 +16,7 @@ class FakeAgent:
         self.routes = routes
         self.posts = []
         self.gets = []
+        self.pushes = []
 
     def get(self, path, timeout=4):
         self.gets.append(path)
@@ -24,6 +25,9 @@ class FakeAgent:
     def post(self, path, timeout=6):
         self.posts.append(path)
         return 200
+
+    def push(self, key, obj, ttl=20, timeout=3):
+        self.pushes.append((key, json.loads(json.dumps(obj)), ttl))
 
 
 class SentLog:
@@ -498,6 +502,7 @@ def test_all_uses_the_main_loop_reading_for_the_computer_on_screen(tmp_path):
     assert br.pcs[0]["sum"]["c"] == round(12.5)
     local = br.pcs[0]["agent"]
     n = len(local.gets)
+    br.ser = SentLog()  # display plugged in
     br.poll_pc(0)  # on screen: the main loop reads it, the poller does not
     assert len(local.gets) == n
 
@@ -608,3 +613,88 @@ def test_a_request_that_times_out_is_not_sent_again(tmp_path):
         assert hits.count("/slow") == 1
     finally:
         srv.shutdown()
+
+
+# ---------------------------------------------------------------- the phone panel
+def test_panel_message(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.msg_state()  # the computer on screen, as the main loop reads it
+    br.pcs[0]["ok"] = True
+    br.pcs[1]["ok"], br.pcs[1]["sum"], br.pcs[1]["cl"] = True, {"c": 50, "g": None, "r": 90, "n": 2000}, 12
+    m = br.msg_panel()
+    assert m["v"] == 1 and [p["name"] for p in m["pcs"]] == ["asus", "minipc"]
+    a, r = m["pcs"]
+    assert a["active"] is True and a["via"] == "USB" and a["ok"] == 1 and a["c"] == round(12.5)
+    assert r == {"name": "minipc", "via": "Tailscale", "ok": 1, "active": False, "c": 50, "g": None, "r": 90,
+                 "n": 2000, "cl": 12}
+    br.pcs[1]["ok"] = False
+    assert br.msg_panel()["pcs"][1] == {"name": "minipc", "via": "Tailscale", "ok": 0, "active": False}
+
+
+def test_panel_tick_pushes_to_this_pc_every_2_s(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.panel_tick()
+    br.panel_tick()
+    pushes = br.pcs[0]["agent"].pushes
+    assert len(pushes) == 1 and pushes[0][0] == "cyd-computers" and pushes[0][2] == 20
+    assert br.pcs[1]["agent"].pushes == []
+
+
+def test_panel_needs_two_computers_and_can_be_off(tmp_path):
+    br = make_bridge({"/api/state": STATE})
+    assert br.msg_panel() is None
+    br2, _ = two_pc_bridge(tmp_path)
+    br2.args.no_panel = True
+    br2.panel_tick()
+    assert br2.pcs[0]["agent"].pushes == []
+
+
+def test_no_panel_in_demo():
+    br = make_bridge(None, demo=True)
+    assert len(br.pcs) == 2 and br.msg_panel() is None
+
+
+def test_panel_push_failure_is_quiet(tmp_path, capsys):
+    br, _ = two_pc_bridge(tmp_path)
+
+    def down(*a, **k):
+        raise OSError("connection refused")
+    br.pcs[0]["agent"].push = down
+    br.panel_tick()
+    br.panel_sent = 0
+    br.panel_tick()
+    assert capsys.readouterr().out.count("panel") == 1
+
+
+def test_active_computer_polled_without_display(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.ser = None
+    br.poll_pc(0)
+    assert br.pcs[0]["agent"].gets[0] == "/api/state"
+    assert br.pcs[0]["ok"] is True and br.pcs[0]["sum"]["c"] == round(12.5)
+    br.ser = SentLog()
+    br.pcs[0]["agent"].gets.clear()
+    br.poll_pc(0)
+    assert br.pcs[0]["agent"].gets == []
+
+
+def test_local_agent_push_sends_json(monkeypatch):
+    seen = {}
+
+    class R:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout):
+        seen.update(url=req.full_url, data=json.loads(req.data), ctype=req.get_header("Content-type"),
+                    method=req.get_method())
+        return R()
+    monkeypatch.setattr(b.urllib.request, "urlopen", fake_urlopen)
+    b.Agent("http://127.0.0.1:8765").push("cyd-computers", {"v": 1}, ttl=20)
+    assert seen == {"url": "http://127.0.0.1:8765/api/push/cyd-computers?ttl=20", "data": {"v": 1},
+                    "ctype": "application/json", "method": "POST"}
