@@ -11,6 +11,7 @@ over Wi-Fi (HTTPS to their port 8766, trusting only their certificate, with thei
 page to switch; the page after Home shows them all. Pair one with the link from its "Pair a phone over Wi-Fi" window:
   phonebox_cyd_bridge.py pair 'https://ersinkoc.github.io/phonebox/pair/#v=1&pc=...' [--name minipc]
   phonebox_cyd_bridge.py list | forget NAME | rename OLD NEW      (then restart the bridge)
+  phonebox_cyd_bridge.py add-page    the same page on the phone panel of this PC (pushed every 2 s; --no-panel)
 
 Local control port (127.0.0.1 only, default 8781), for testing and diagnostics:
   /shot      PNG of the screen          /page?n=3       go to page 3 (0 = Home)
