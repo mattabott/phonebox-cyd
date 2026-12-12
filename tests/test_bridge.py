@@ -283,3 +283,187 @@ def test_settings_change_refetches_weather_only_for_a_new_place(tmp_path):
     write("it", 45.4, 4000)                             # new place: ask again
     br.load_config()
     assert br.weather_msg is None and br.weather_raw is None
+
+
+# ---------------------------------------------------------------- several computers
+STATE = {"host": "ubuntu", "pc": {"cpu": 12.5, "ramUsedGb": 3, "ramTotalGb": 16}, "toggles": {"mute": True}}
+
+
+def two_pc_bridge(tmp_path, active=""):
+    path = tmp_path / "computers.json"
+    b.save_computers(str(path), {"local": {"name": "asus"}, "active": active, "remote": [
+        {"name": "minipc", "pc": "mini", "hosts": ["192.0.2.1", "100.100.1.2"], "port": 8766, "token": "k",
+         "fingerprint": "ab" * 32}]})
+    br = make_bridge(None, computers=str(path))
+    local, remote = FakeAgent({"/api/state": STATE}), FakeAgent({
+        "/api/state": dict(STATE, host="server-1"),
+        "/api/config": {"config": {"shortcuts": [{"id": "mute", "label": "Mute", "toggle": True, "color": "#f59e0b"},
+                                                 {"id": "lock", "label": "Lock", "color": "#ef4444"}]}}})
+    remote.via = "Tailscale"
+    br.pcs[0]["agent"], br.pcs[1]["agent"] = local, remote
+    br.agent = br.pcs[br.active]["agent"]
+    return br, path
+
+
+def test_computers_file_is_private_and_lists_this_pc_first(tmp_path):
+    br, path = two_pc_bridge(tmp_path)
+    assert [p["name"] for p in br.pcs] == ["asus", "minipc"] and br.active == 0
+    assert (path.stat().st_mode & 0o777) == 0o600
+    s = br.msg_state()
+    assert s["cpu"] == 12.5 and s["rt"] == 16 and s["host"] == "asus" and s["via"] == "USB"
+
+
+def test_switch_shows_the_other_computer_and_is_remembered(tmp_path):
+    br, path = two_pc_bridge(tmp_path)
+    br.need_resync = False
+    br.switch_pc(1)
+    assert br.active == 1 and br.need_resync and json.loads(path.read_text())["active"] == "minipc"
+    s = br.msg_state()
+    assert s["host"] == "minipc" and s["via"] == "Tailscale" and s["cpu"] == 12.5
+    sc = br.msg_remote_shortcuts()
+    assert [x["i"] for x in sc["s"]] == ["mute", "lock"]  # icons without the commands the phone API leaves out
+    assert br.msg_state()["on"] == ["mute"]  # toggles by id on other computers
+    assert br.msg_remote_shortcuts() is None  # unchanged: not resent before a minute
+    br2, _ = two_pc_bridge(tmp_path, active="minipc")
+    assert br2.active == 1
+    br.switch_pc(0)
+    assert json.loads(path.read_text())["active"] == ""
+
+
+def test_switch_ignores_bad_index(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.switch_pc(5)
+    assert br.active == 0
+
+
+def test_pcs_message(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.set_ok(0, True)
+    m = br.msg_pcs()
+    assert m == {"t": "pcs", "a": 0, "l": [{"n": "asus", "v": "USB", "ok": 1}, {"n": "minipc", "v": "Tailscale", "ok": 2}]}
+    assert br.msg_pcs() is None  # unchanged
+    br.set_ok(1, False)
+    assert br.msg_pcs()["l"][1]["ok"] == 0
+    one = make_bridge({"/api/state": STATE}, computers=str(tmp_path / "none.json"))
+    assert one.msg_pcs() is None  # a single computer: no picker
+
+
+def test_device_pc_command(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.on_device({"c": "pc", "n": 1})
+    assert br.active == 1 and br.agent is br.pcs[1]["agent"]
+
+
+LINK = ("https://ersinkoc.github.io/phonebox/pair/#v=1&pc=mini&fp=" + "AB" * 32
+        + "&port=8766&h=192.168.1.20,100.64.0.2&c=abc_-123")
+
+
+def test_parse_pair_link():
+    p = b.parse_pair_link(LINK)
+    assert p == {"pc": "mini", "fingerprint": "ab" * 32, "port": 8766, "hosts": ["192.168.1.20", "100.64.0.2"],
+                 "code": "abc_-123"}
+    for bad in ("https://ersinkoc.github.io/phonebox/pair/", LINK.replace("fp=" + "AB" * 32, "fp=zz"),
+                LINK.replace("&c=abc_-123", "")):
+        try:
+            b.parse_pair_link(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+
+
+def test_pair_list_rename_forget(tmp_path, monkeypatch, capsys):
+    path = str(tmp_path / "c.json")
+    monkeypatch.setattr(b, "claim_pairing", lambda link: {
+        "pc": "server-1", "hosts": ["100.64.0.2"], "port": 8766, "token": "t", "fingerprint": "cd" * 32,
+        "found_at": "100.64.0.2"})
+    assert b.main(["--computers", path, "pair", LINK, "--name", "minipc"]) == 0
+    assert b.main(["--computers", path, "pair", LINK]) == 0  # same certificate: replaces, keeps one entry
+    d = b.load_computers(path)
+    assert [e["name"] for e in d["remote"]] == ["server-1"]
+    assert b.main(["--computers", path, "rename", "server-1", "minipc"]) == 0
+    assert b.main(["--computers", path, "rename", b.local_name(d), "asus"]) == 0
+    assert b.main(["--computers", path, "rename", "asus", "minipc"]) == 1  # names stay unique
+    b.main(["--computers", path, "list"])
+    out = capsys.readouterr().out
+    assert "0  asus  (this PC, USB)" in out and "1  minipc" in out
+    assert b.main(["--computers", path, "forget", "minipc"]) == 0
+    assert b.load_computers(path)["remote"] == []
+    assert b.main(["--computers", path, "forget", "minipc"]) == 1
+
+
+def test_remote_agent_pins_the_certificate_and_sends_the_key(tmp_path):
+    """A real TLS server with a self-signed certificate, like PhoneBox's Wi-Fi port."""
+    import shutil
+    import ssl
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import pytest
+    if not shutil.which("openssl"):
+        pytest.skip("openssl not installed")
+    key, crt = tmp_path / "k.pem", tmp_path / "c.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-keyout", str(key), "-out", str(crt), "-days", "2", "-subj", "/CN=PhoneBox agent (t)"],
+                   check=True, capture_output=True)
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization"), self.headers.get("X-PhoneBox-Device")))
+            ok = self.headers.get("Authorization") == "Bearer secret"
+            body = json.dumps({"host": "remote"}).encode() if ok else b""
+            self.send_response(200 if ok else 401)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(crt), str(key))
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        der = ssl.PEM_cert_to_DER_cert(crt.read_text())
+        import hashlib
+        fp = hashlib.sha256(der).hexdigest()
+        port = srv.server_address[1]
+        entry = {"name": "t", "hosts": ["127.0.0.1"], "port": port, "token": "secret", "fingerprint": fp}
+        a = b.RemoteAgent(entry)
+        assert a.get("/api/state") == {"host": "remote"} and a.get("/api/state") == {"host": "remote"}
+        assert a.post("/api/media/next") == 200
+        path, auth, dev = seen[0]
+        assert auth == "Bearer secret" and dev.startswith("cyd") and dev.isalnum() and len(dev) <= 32
+        n = len(seen)
+        try:  # another certificate: nothing is sent, not even the key
+            b.RemoteAgent(dict(entry, fingerprint="00" * 32)).get("/api/state")
+            raise AssertionError("connected to the wrong certificate")
+        except OSError as e:
+            assert "not the paired computer's certificate" in str(e)
+        assert len(seen) == n
+        try:
+            b.RemoteAgent(dict(entry, token="wrong")).get("/api/state")
+            raise AssertionError("wrong key accepted")
+        except b.NotPaired:
+            pass
+    finally:
+        srv.shutdown()
+
+
+def test_demo_has_two_computers():
+    br = make_bridge(None, demo=True)
+    br.ser = SentLog()
+    br.switch_pc(1)
+    br.step()
+    kinds = {m["t"] for m in br.ser.lines}
+    assert {"st", "sc", "pcs"} <= kinds
+    st = next(m for m in br.ser.lines if m["t"] == "st")
+    assert st["host"] == "laptop" and st["via"] == "Tailscale"
+    assert br.pcs[1]["agent"].get("/api/wake/macs") == {"macs": []}

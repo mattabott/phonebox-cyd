@@ -12,6 +12,9 @@ enum TextId {
   T_FEELS,   // %d = apparent temperature
   T_COLORS,  // %d = gamma preset
   T_CAL_TITLE, T_CAL_TAP, T_CAL_SAVED, T_CAL_CANCELLED, T_HOLD_TO_CAL, T_RELEASE,
+  T_COMPUTERS,
+  T_PC_UNREACHABLE,  // %s = computer name
+  T_PC_CONNECTING,   // %s = computer name
   T_COUNT
 };
 

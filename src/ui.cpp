@@ -66,7 +66,7 @@ static const char *FA(uint16_t cp) {
 enum : uint16_t {
   I_PLAY = 0xf04b, I_PAUSE = 0xf04c, I_PREV = 0xf048, I_NEXT = 0xf051, I_MUTE = 0xf6a9, I_VOLUP = 0xf028,
   I_CIRCLE = 0xf111, I_BELL = 0xf0f3, I_GITHUB = 0xf09b, I_AST = 0xf069, I_UP = 0xf062, I_DOWN = 0xf063,
-  I_MUSIC = 0xf001, I_LOCK = 0xf023
+  I_MUSIC = 0xf001, I_LOCK = 0xf023, I_DESKTOP = 0xf108, I_USB = 0xf287, I_WIFI = 0xf1eb
 };
 
 // ---------------------------------------------------------------- object helpers
@@ -183,7 +183,19 @@ static uint32_t baseMs = 0;
 static uint32_t lastSt = 0;
 static bool haveSt = false;
 static char host[24] = "PC";
+static char via[12] = "USB";
 static int claudePct = -1;
+
+// computers the bridge can show ({"t":"pcs"}); the header on Home opens the picker when there are two or more
+#define MAX_PCS 6
+static int pcCount = 0, pcActive = 0;
+static char pcName[MAX_PCS][21];
+static char pcVia[MAX_PCS][12];
+static uint8_t pcOk[MAX_PCS];  // 0 = not reachable, 1 = reachable, 2 = not checked yet
+static bool switching = false;  // a computer was chosen: its first data has not arrived yet
+static lv_obj_t *pickBox = nullptr;
+static void openPicker();
+static void resetCharts();
 
 static bool mHave = false, mPlaying = false;
 static uint32_t mPos = 0, mDur = 0, mRx = 0;
@@ -250,6 +262,9 @@ static void alignUnit(StatTile &t) {
 static void buildHome(lv_obj_t *p) {
   hHdr = lbl(p, &pb_f12, C_TXT2, 8, 6, "", 172);
   lv_label_set_recolor(hHdr, true);
+  lv_obj_add_flag(hHdr, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_ext_click_area(hHdr, 8);
+  lv_obj_add_event_cb(hHdr, [](lv_event_t *) { if (pcCount > 1) openPicker(); }, LV_EVENT_CLICKED, nullptr);
   hClock = lbl(p, &pb_f60l, C_TXT, 4, 22, "--:--");
   hSec = lbl(p, &pb_f20m, C_DIM, 150, 26, "");
   hDate = lbl(p, &pb_f16m, C_TXT2, 8, 80, "", 170);
@@ -676,15 +691,103 @@ void ui_init() {
 
 // ================================================================= updates from messages
 static void updateHeader() {
-  char b[128];
-  if (!ui_link_ok()) {
-    snprintf(b, sizeof b, "#ef4444 %s#  %s", FA(I_CIRCLE), tr(T_PC_OFFLINE));
-  } else if (claudePct >= 0) {
-    snprintf(b, sizeof b, "#22c55e %s#  %s · USB  ·  Claude #ffffff %d%%#", FA(I_CIRCLE), host, claudePct);
+  char b[160], who[48];
+  const char *more = pcCount > 1 ? FA(I_DOWN) : "";  // tap to choose another computer
+  if (switching || !ui_link_ok()) {
+    if (pcCount > 1 && pcActive < pcCount) {
+      bool waiting = switching && pcOk[pcActive] != 0;  // just chosen and not known to be down
+      snprintf(who, sizeof who, tr(waiting ? T_PC_CONNECTING : T_PC_UNREACHABLE), pcName[pcActive]);
+    } else {
+      strlcpy(who, tr(T_PC_OFFLINE), sizeof who);
+    }
+    snprintf(b, sizeof b, "#%s %s#  %s %s", switching ? "f59e0b" : "ef4444", FA(I_CIRCLE), who, more);
   } else {
-    snprintf(b, sizeof b, "#22c55e %s#  %s · USB", FA(I_CIRCLE), host);
+    // "● asus ↓ · USB · Claude 65%"; the link (USB, Wi-Fi, Tailscale) goes first when it does not fit
+    char cl[40] = "";
+    if (claudePct >= 0) snprintf(cl, sizeof cl, " ·  Claude #ffffff %d%%#", claudePct);
+    for (int withVia = 1; withVia >= 0; withVia--) {
+      snprintf(b, sizeof b, "#22c55e %s#  %s%s%s%s%s%s", FA(I_CIRCLE), host, *more ? " " : "", more,
+               withVia ? " · " : "", withVia ? via : "", cl);
+      lv_point_t sz;
+      lv_txt_get_size(&sz, b, &pb_f12, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_RECOLOR);
+      if (sz.x <= 172) break;
+    }
   }
   setTxt(hHdr, b);
+}
+
+// ---------------------------------------------------------------- computer picker (over every page)
+static void closePicker() {
+  if (pickBox) {
+    lv_obj_del_async(pickBox);  // may be called from one of its own buttons' events
+    pickBox = nullptr;
+  }
+}
+
+static void pickCb(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  closePicker();
+  if (i < 0 || i >= pcCount) return;
+  char b[32];
+  snprintf(b, sizeof b, "{\"c\":\"pc\",\"n\":%d}", i);
+  send_cmd(b);
+  if (i != pcActive) {
+    pcActive = i;
+    switching = true;
+    claudePct = -1;
+    resetCharts();
+    updateHeader();
+    ui_toast(pcName[i], 1500);
+  }
+}
+
+static void openPicker() {
+  closePicker();
+  pickBox = box(lv_layer_top(), 0, 0, 320, 240, 0x000000, 0, LV_OPA_COVER);
+  lv_obj_add_flag(pickBox, LV_OBJ_FLAG_CLICKABLE);  // a tap outside the list closes it
+  lv_obj_add_event_cb(pickBox, [](lv_event_t *) { closePicker(); }, LV_EVENT_CLICKED, nullptr);
+  lbl(pickBox, &pb_f11b, C_TEAL, 20, 8, tr(T_COMPUTERS));
+  for (int i = 0; i < pcCount; i++) {
+    int y = 26 + i * 35;
+    bool act = i == pcActive;
+    lv_obj_t *r = box(pickBox, 16, y, 288, 31, act ? C_CARD2 : C_CARD, 10);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(r, pickCb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    if (act) {
+      lv_obj_set_style_border_width(r, 2, 0);
+      lv_obj_set_style_border_color(r, lv_color_hex(C_TEAL), 0);
+    }
+    uint32_t dot = pcOk[i] == 1 ? C_GREEN : pcOk[i] == 0 ? C_RED : C_DIM;
+    lbl(r, &pb_f12, dot, 10, 8, FA(I_CIRCLE));
+    lbl(r, &pb_f16m, C_TXT2, 28, 6, FA(I_DESKTOP));
+    lbl(r, &pb_f16m, act ? C_TXT : C_TXT2, 54, 6, pcName[i], 150);
+    char v[24];
+    bool usb = !strcmp(pcVia[i], "USB");
+    snprintf(v, sizeof v, "%s %s", pcVia[i], pcVia[i][0] ? FA(usb ? I_USB : I_WIFI) : "");
+    lbl(r, &pb_f12, C_DIM, 186, 9, v, 92, LV_TEXT_ALIGN_RIGHT);
+  }
+}
+
+static void onPcs(JsonDocument &d) {
+  JsonArray l = d["l"].as<JsonArray>();
+  int n = 0;
+  for (JsonObject o : l) {
+    if (n >= MAX_PCS) break;
+    strlcpy(pcName[n], o["n"] | "?", sizeof pcName[n]);
+    strlcpy(pcVia[n], o["v"] | "", sizeof pcVia[n]);
+    pcOk[n] = (uint8_t)(o["ok"] | 2);
+    n++;
+  }
+  pcCount = n;
+  int a = d["a"] | 0;
+  if (a != pcActive) {  // the bridge chose another computer (its control port, or a restart)
+    switching = true;
+    claudePct = -1;
+    resetCharts();
+  }
+  pcActive = (a >= 0 && a < n) ? a : 0;
+  if (pickBox) openPicker();  // refresh the open list
+  updateHeader();
 }
 
 static void updateMediaUI() {
@@ -708,12 +811,25 @@ static void pushChart(lv_obj_t *c, lv_chart_series_t *s, int v) { lv_chart_set_n
 static float netHistD[60], netHistU[60];
 static int netIdx = 0;
 
+// another computer on screen: its history starts empty instead of continuing the previous one's
+static void resetCharts() {
+  for (auto &t : st4) lv_chart_set_all_value(t.chart, t.ser, LV_CHART_POINT_NONE);
+  for (ChartCard *c : {&sCpu, &sGpu, &sNet}) {
+    if (c->s1) lv_chart_set_all_value(c->chart, c->s1, LV_CHART_POINT_NONE);
+    if (c->s2) lv_chart_set_all_value(c->chart, c->s2, LV_CHART_POINT_NONE);
+  }
+  for (int i = 0; i < 60; i++) netHistD[i] = netHistU[i] = 0;
+  netIdx = 0;
+}
+
 static void onState(JsonDocument &d) {
   baseLt = d["lt"].as<int64_t>();
   baseMs = millis();
   lastSt = millis();
   haveSt = true;
   strlcpy(host, d["host"] | "PC", sizeof host);
+  strlcpy(via, d["via"] | "USB", sizeof via);
+  switching = false;
   if (!d["cl"].isNull()) claudePct = d["cl"].as<int>();
   updateHeader();
 
@@ -1058,6 +1174,7 @@ void ui_handle(JsonDocument &d) {
   else if (!strcmp(t, "pr")) onProcs(d);
   else if (!strcmp(t, "wx")) onWeather(d);
   else if (!strcmp(t, "sc")) onShortcuts(d);
+  else if (!strcmp(t, "pcs")) onPcs(d);
 }
 
 // ================================================================= tick

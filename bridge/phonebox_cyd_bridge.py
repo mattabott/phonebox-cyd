@@ -6,16 +6,28 @@ and sends it to the display over USB serial, one JSON line per message. Touches 
 way and are forwarded to the agent (media keys, volume, shortcuts). The weather comes from Open-Meteo for the city
 set in PhoneBox, like on the phone.
 
+Several computers: the bridge can also show other computers that run PhoneBox with Wi-Fi on, like a phone paired
+over Wi-Fi (HTTPS to their port 8766, trusting only their certificate, with their key). Tap the header on the Home
+page to switch. Pair one with the link from its "Pair a phone over Wi-Fi" window:
+  phonebox_cyd_bridge.py pair 'https://ersinkoc.github.io/phonebox/pair/#v=1&pc=...' [--name minipc]
+  phonebox_cyd_bridge.py list | forget NAME | rename OLD NEW      (then restart the bridge)
+
 Local control port (127.0.0.1 only, default 8781), for testing and diagnostics:
   /shot      PNG of the screen          /page?n=3       go to page 3 (0 = Home)
   /tap?x=&y= simulated touch (x2/y2/ms for a drag)   /ping   firmware version and free memory
   /cal       start touch calibration    /gamma?n=0..2   panel gamma preset   /toast?m=text   /bl?v=0..255
+  /pc?n=1    show computer 1 (0 = this PC)
 """
 import argparse
+import hashlib
+import http.client
+import ipaddress
 import json
 import math
 import os
 import queue
+import socket
+import ssl
 import struct
 import sys
 import threading
@@ -42,6 +54,20 @@ def default_config_path():
 
 
 DEFAULT_CONFIG = default_config_path()
+
+
+def default_computers_path():
+    """The bridge's own list of paired computers (it holds their keys: owner-only)."""
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "phonebox-cyd", "computers.json")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/phonebox-cyd/computers.json")
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "phonebox-cyd", "computers.json")
+
+
+DEFAULT_COMPUTERS = default_computers_path()
+MAX_COMPUTERS = 6  # this PC + 5 paired ones: what the display's picker shows
 PROCS_PAGE = 4
 QUOTAS_PAGE = 1
 
@@ -193,6 +219,8 @@ def shortcut_icon(sc):
             return icon
     words = f"{sid} {cmd} {label}"
     table = [
+        ("monitoroff", "moon"), ("monitor-off", "moon"), ("screen off", "moon"), ("sleep", "moon"),
+        ("mute", "mute"), ("lock", "lock"), ("shutdown", "power"), ("power", "power"),
         ("terminal", "terminal"), ("files", "folder"), ("xdg-open", "folder"), ("nautilus", "folder"),
         ("explorer", "folder"), ("vscode", "code"), ("code", "code"), ("http", "globe"), ("browser", "globe"),
         ("chrome", "globe"), ("firefox", "globe"), ("spotify", "headphones"), ("music", "music"),
@@ -203,6 +231,15 @@ def shortcut_icon(sc):
         if key in words:
             return icon
     return ""
+
+
+def toggle_key(sc):
+    """The name /api/state's "toggles" uses for an on/off shortcut: the builtin's name, or (other computers, whose
+    commands the phone API leaves out) the shortcut's id when it is marked as a toggle."""
+    cmd = sc.get("cmd") or ""
+    if cmd.startswith("builtin:"):
+        return cmd.split(":", 1)[1]
+    return sc.get("id") if sc.get("toggle") else None
 
 
 # ------------------------------------------------------------------ minimal PNG writer (no dependencies)
@@ -250,6 +287,211 @@ class Agent:
                 return r.status
         except urllib.error.HTTPError as e:
             return e.code
+
+
+# ------------------------------------------------------------------ other computers (PhoneBox's Wi-Fi port)
+class NotPaired(PermissionError):
+    """The computer refused the key: it was rotated (a phone was disconnected there) or Wi-Fi was turned off."""
+
+
+def device_id():
+    """The id the bridge sends as X-PhoneBox-Device (letters and digits, at most 32): the other computer lists the
+    display among its phones under it, where it can be named or disconnected."""
+    return "cyd" + hashlib.sha256(socket.gethostname().encode()).hexdigest()[:12]
+
+
+def via_of(host):
+    try:
+        return "Tailscale" if ipaddress.ip_address(host) in ipaddress.ip_network("100.64.0.0/10") else "Wi-Fi"
+    except ValueError:
+        return "Wi-Fi"
+
+
+class RemoteAgent:
+    """Another computer's PhoneBox agent, reached the way a phone paired over Wi-Fi reaches it: HTTPS to its Wi-Fi
+    port, trusting only the certificate whose SHA-256 fingerprint came with the pairing (it is self-signed, so the
+    usual CA and host-name checks do not apply; the fingerprint replaces them and is checked before anything is sent),
+    and its Wi-Fi key as a Bearer token. Its addresses are tried in order; the last one that worked goes first."""
+
+    def __init__(self, entry, connect_timeout=2.5):
+        self.name = entry["name"]
+        self.hosts = list(entry.get("hosts") or [])
+        self.port = int(entry.get("port") or 8766)
+        self.token = entry["token"]
+        self.fingerprint = entry["fingerprint"].lower().replace(":", "")
+        self.connect_timeout = connect_timeout
+        self.host = None  # the address in use
+        self.last_host = None  # the last one that worked (for the via label while the computer is away)
+        self.conn = None
+        self.lock = threading.Lock()
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.ctx.check_hostname = False
+        self.ctx.verify_mode = ssl.CERT_NONE  # pinned below instead
+
+    @property
+    def via(self):
+        h = self.host or self.last_host
+        return via_of(h) if h else ""
+
+    def _try(self, host):
+        conn = http.client.HTTPSConnection(host, self.port, timeout=self.connect_timeout, context=self.ctx)
+        try:
+            conn.connect()
+            der = conn.sock.getpeercert(binary_form=True)
+            if hashlib.sha256(der).hexdigest() != self.fingerprint:
+                raise ssl.SSLError("not the paired computer's certificate")
+        except OSError:
+            conn.close()
+            raise
+        return conn
+
+    def _connect(self):
+        """The address that worked last, then all the others at once (a LAN address is often unreachable away from
+        home or behind a VPN): the first that answers with the paired certificate wins."""
+        errors = []
+        if self.host:
+            try:
+                self.conn = self._try(self.host)
+                return self.conn
+            except OSError as e:
+                errors.append(f"{self.host}: {e}")
+        rest = [h for h in self.hosts if h != self.host]
+        results = queue.Queue()
+
+        def attempt(h):
+            try:
+                results.put((h, self._try(h), None))
+            except OSError as e:
+                results.put((h, None, e))
+
+        for h in rest:
+            threading.Thread(target=attempt, args=(h,), daemon=True).start()
+        found = None
+        received = 0
+        for _ in rest:
+            h, conn, err = results.get()
+            received += 1
+            if conn is None:
+                errors.append(f"{h}: {err}")
+            else:
+                found = (h, conn)
+                break
+        if found:
+            self.host, self.conn = found
+            self.last_host = self.host
+            threading.Thread(target=self._close_late, args=(results, len(rest) - received), daemon=True).start()
+            return self.conn
+        self.host = None
+        raise OSError(f"{self.name} not reachable ({'; '.join(errors) or 'no address'})")
+
+    @staticmethod
+    def _close_late(results, pending):
+        """Closes the connections of the addresses that answered after the winner."""
+        for _ in range(max(0, pending)):
+            _, conn, _ = results.get()
+            if conn:
+                conn.close()
+
+    def _request(self, method, path, timeout):
+        headers = {"Authorization": "Bearer " + self.token, "X-PhoneBox-Device": device_id(),
+                   "X-PhoneBox-Model": "PhoneBox CYD", "Accept": "application/json"}
+        with self.lock:
+            for attempt in (0, 1):  # a kept-alive connection the other side closed: once more on a new one
+                fresh = self.conn is None
+                conn = self.conn or self._connect()
+                try:
+                    conn.sock.settimeout(timeout)
+                    conn.request(method, path, body=b"" if method == "POST" else None, headers=headers)
+                    r = conn.getresponse()
+                    body = r.read()
+                except (OSError, http.client.HTTPException) as e:
+                    conn.close()
+                    self.conn = None
+                    if fresh or attempt:
+                        raise OSError(f"{self.name}: {e}") from None
+                    continue
+                if r.getheader("Connection", "").lower() == "close":
+                    conn.close()
+                    self.conn = None
+                if r.status in (401, 403):
+                    raise NotPaired(f"{self.name} refused the key: pair it again")
+                return r.status, body
+        raise OSError(f"{self.name}: no answer")
+
+    def get(self, path, timeout=4):
+        status, body = self._request("GET", path, timeout)
+        if status != 200:
+            raise OSError(f"{self.name}: HTTP {status} for {path.split('?')[0]}")
+        return json.loads(body.decode("utf-8"))
+
+    def post(self, path, timeout=6):
+        return self._request("POST", path, timeout)[0]
+
+
+def parse_pair_link(link):
+    """The link from PhoneBox's "Pair a phone over Wi-Fi" window: everything is in the fragment."""
+    frag = urllib.parse.urlparse(link.strip()).fragment
+    q = dict(urllib.parse.parse_qsl(frag, keep_blank_values=True))
+    if q.get("v") != "1" or not q.get("c") or not q.get("fp") or not q.get("h"):
+        raise ValueError("not a PhoneBox pairing link (copy the whole link, with the part after #)")
+    fp = q["fp"].lower()
+    if len(fp) != 64 or any(ch not in "0123456789abcdef" for ch in fp):
+        raise ValueError("the link's certificate fingerprint is not valid")
+    hosts = [h for h in q["h"].split(",") if h]
+    return {"pc": q.get("pc") or hosts[0], "fingerprint": fp, "port": int(q.get("port") or 8766),
+            "hosts": hosts, "code": q["c"]}
+
+
+def claim_pairing(link, timeout=5):
+    """Trades the link's one-time code for the computer's Wi-Fi key, over TLS to the pinned certificate."""
+    p = parse_pair_link(link)
+    probe = RemoteAgent({"name": p["pc"], "hosts": p["hosts"], "port": p["port"], "token": "",
+                         "fingerprint": p["fingerprint"]}, connect_timeout=timeout)
+    conn = probe._connect()  # checks the fingerprint before the code leaves this PC
+    try:
+        body = json.dumps({"code": p["code"]}).encode()
+        conn.request("POST", "/api/pair/claim", body=body, headers={
+            "Content-Type": "application/json", "X-PhoneBox-Device": device_id(), "X-PhoneBox-Model": "PhoneBox CYD"})
+        r = conn.getresponse()
+        data = r.read()
+    finally:
+        conn.close()
+    if r.status != 200:
+        raise PermissionError("the computer refused the code: it is used, expired (5 minutes) or replaced by a newer one")
+    d = json.loads(data.decode("utf-8"))
+    if not d.get("token") or (d.get("fingerprint") or "").lower() != p["fingerprint"]:
+        raise ValueError("unexpected answer from the computer")
+    return {"pc": d.get("pc") or p["pc"], "hosts": d.get("hosts") or p["hosts"], "port": int(d.get("port") or p["port"]),
+            "token": d["token"], "fingerprint": p["fingerprint"], "found_at": probe.host}
+
+
+def load_computers(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        d = {}
+    d.setdefault("local", {})
+    d.setdefault("remote", [])
+    d.setdefault("active", "")
+    return d
+
+
+def save_computers(path, d):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def local_name(d):
+    return (d.get("local") or {}).get("name") or socket.gethostname().split(".")[0]
 
 
 DEMO_CONFIG = {
@@ -317,6 +559,11 @@ class DemoAgent:
                     ("python3", 3, 0.6, 80), ("docker", 4, 0.4, 350), ("pipewire", 2, 0.3, 30),
                     ("Slack", 4, 0.3, 600), ("node", 2, 0.2, 240), ("sshd", 1, 0.0, 8)]
             return {"total": 312, "groups": [{"name": n, "count": c, "cpu": cpu, "memMb": mem} for n, c, cpu, mem in rows]}
+        if path == "/api/config":  # as other computers send it: without the commands
+            return {"config": {"shortcuts": [{k: v for k, v in sc.items() if k != "cmd"} | {"toggle": k == "mute"}
+                                             for sc in DEMO_CONFIG["shortcuts"] for k in [sc["id"]]]}}
+        if path == "/api/wake/macs":
+            return {"macs": []}
         raise KeyError(path)
 
     def post(self, path, timeout=6):
@@ -333,6 +580,14 @@ class Bridge:
         self.demo = bool(getattr(args, "demo", False))
         self.agent = DemoAgent() if self.demo else Agent(args.agent)
         self.config_path = getattr(args, "config", DEFAULT_CONFIG)
+        self.computers_path = getattr(args, "computers", None)
+        self.pcs = []      # [{"name", "agent", "remote", "ok"}]; 0 = this PC
+        self.active = 0
+        self.local_named = False
+        self.pcs_sent = 0
+        self.pcs_sig = None
+        self.remote_sc_sig = None
+        self.load_pcs()
         self.lang = pick_lang(getattr(args, "lang", "auto"), None)
         self.ser = None
         self.wlock = threading.Lock()
@@ -350,10 +605,93 @@ class Bridge:
         self.shortcuts_sent = 0
         self.shots = queue.Queue()
         self.last_pong = None
+        self.hello_logged = 0
+        self.fw = None
         self.next = {}
 
     def t(self, key):
         return TEXT[self.lang][key]
+
+    # ---------------- computers
+    def load_pcs(self):
+        """This PC first, then the computers paired with `pair` (at most MAX_COMPUTERS in all)."""
+        if self.demo:
+            self.pcs = [{"name": "desktop", "agent": self.agent, "remote": False, "ok": True},
+                        {"name": "laptop", "agent": DemoAgent(), "remote": True, "ok": True, "via": "Tailscale"}]
+            return
+        d = load_computers(self.computers_path) if self.computers_path else {"local": {}, "remote": [], "active": ""}
+        self.local_named = bool((d.get("local") or {}).get("name"))
+        self.pcs = [{"name": local_name(d), "agent": self.agent, "remote": False, "ok": None}]
+        for e in d["remote"][:MAX_COMPUTERS - 1]:
+            try:
+                self.pcs.append({"name": e["name"], "agent": RemoteAgent(e), "remote": True, "ok": None})
+            except (KeyError, TypeError, ValueError) as err:
+                log("computers.json: skipped an entry:", err)
+        names = [pc["name"] for pc in self.pcs]
+        self.active = names.index(d["active"]) if d.get("active") in names else 0
+        self.agent = self.pcs[self.active]["agent"]
+        if len(self.pcs) > 1:
+            log("computers:", ", ".join(names), "- showing", names[self.active])
+
+    def is_remote(self):
+        return bool(self.pcs and self.pcs[self.active]["remote"])
+
+    def switch_pc(self, n):
+        if not 0 <= n < len(self.pcs) or n == self.active:
+            self.pcs_sig = None  # resend the list: the display closes its picker on it
+            return
+        self.active = n
+        pc = self.pcs[n]
+        self.agent = pc["agent"]
+        self.shortcuts = []
+        self.claude_pct = None
+        self.remote_sc_sig = None
+        self.config_mtime = 0
+        self.pcs_sig = None
+        self.need_resync = True
+        log("showing", pc["name"])
+        if self.computers_path and not self.demo:
+            try:
+                d = load_computers(self.computers_path)
+                d["active"] = pc["name"] if n else ""
+                save_computers(self.computers_path, d)
+            except (OSError, ValueError) as e:
+                log("could not remember the computer:", e)
+
+    def set_ok(self, i, ok):
+        if 0 <= i < len(self.pcs):
+            self.pcs[i]["ok"] = ok
+
+    def msg_pcs(self, force=False):
+        """The computers for the display's picker; sent when something changes, on resync and every 30 s."""
+        if len(self.pcs) < 2 and not force:
+            return None
+        rows = []
+        for i, pc in enumerate(self.pcs):
+            via = "USB" if not pc["remote"] else (pc.get("via") or getattr(pc["agent"], "via", "") or "")
+            rows.append({"n": pc["name"][:20], "v": via, "ok": 1 if pc["ok"] else 0 if pc["ok"] is False else 2})
+        msg = {"t": "pcs", "a": self.active, "l": rows}
+        sig = json.dumps(msg)
+        if not force and sig == self.pcs_sig and time.time() - self.pcs_sent < 30:
+            return None
+        self.pcs_sig, self.pcs_sent = sig, time.time()
+        return msg
+
+    def check_pcs(self):
+        """Background: whether the computers not on screen answer (a light request), every 30 s."""
+        while True:
+            for i, pc in enumerate(list(self.pcs)):
+                if i == self.active or len(self.pcs) < 2:
+                    continue
+                try:
+                    pc["agent"].get("/api/wake/macs", timeout=3)
+                    ok = True
+                except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+                    if pc["ok"] is not False:
+                        log(f"{pc['name']}: {e}")
+                    ok = False
+                pc["ok"] = ok
+            time.sleep(30)
 
     # ---------------- serial
     def find_port(self):
@@ -470,8 +808,10 @@ class Bridge:
     def on_device(self, m):
         c = m.get("c")
         try:
-            if c == "hello":
-                log("display ready, firmware", m.get("fw"))
+            if c == "hello":  # also every 3 s while the display has no data: log it once a minute
+                if time.time() - self.hello_logged > 60 or m.get("fw") != self.fw:
+                    log("display ready, firmware", m.get("fw"))
+                    self.hello_logged, self.fw = time.time(), m.get("fw")
                 self.need_resync = True
             elif c == "page":
                 self.page = int(m.get("n", 0))
@@ -499,6 +839,8 @@ class Bridge:
             elif c == "sort":
                 self.sort = "ram" if m.get("k") == "ram" else "cpu"
                 self.next["procs"] = 0
+            elif c == "pc":
+                self.switch_pc(int(m.get("n", 0)))
             elif c == "pong":
                 self.last_pong = m
             elif c in ("touch", "log"):
@@ -528,7 +870,9 @@ class Bridge:
         self.config_mtime = mt
         lang = pick_lang(getattr(self.args, "lang", "auto"), (cfg.get("display") or {}).get("language"))
         self.send({"t": "lang", "l": lang})
-        self.shortcuts = cfg.get("shortcuts") or []
+        remote = self.is_remote()
+        if not remote:
+            self.shortcuts = cfg.get("shortcuts") or []
         w = cfg.get("weather") or {}
         key = (w.get("city"), w.get("lat"), w.get("lon"), w.get("unit"))
         if key != self.weather_key:  # new place or unit: ask Open-Meteo again (nothing else triggers an early request)
@@ -538,8 +882,25 @@ class Bridge:
             if self.weather_raw:  # same forecast, new language: no new request
                 self.weather_msg = self.weather_from(self.weather_raw, key[0])
                 self.weather_sent = 0
+        return None if remote else self.sc_msg()
+
+    def sc_msg(self):
         return {"t": "sc", "s": [{"id": s.get("id"), "l": s.get("label") or s.get("id"), "c": s.get("color") or "#20292d",
                                   "i": shortcut_icon(s)} for s in self.shortcuts[:12]]}
+
+    def msg_remote_shortcuts(self):
+        """Another computer's shortcuts, from its settings as a phone sees them (labels, colors; never the commands).
+        The weather and the language stay this PC's: the display sits here."""
+        if not self.is_remote():
+            return None
+        cfg = (self.agent.get("/api/config") or {}).get("config") or {}
+        self.shortcuts = cfg.get("shortcuts") or []
+        msg = self.sc_msg()
+        sig = json.dumps(msg)
+        if sig == self.remote_sc_sig and time.time() - self.shortcuts_sent < 60:
+            return None
+        self.remote_sc_sig, self.shortcuts_sent = sig, time.time()
+        return msg
 
     def msg_state(self):
         s = self.agent.get("/api/state")
@@ -566,10 +927,12 @@ class Bridge:
         audio = s.get("audio") or {}
         ping = s.get("ping") or {}
         toggles = s.get("toggles") or {}
-        on = [sc.get("id") for sc in self.shortcuts
-              if (sc.get("cmd") or "").startswith("builtin:") and toggles.get(sc["cmd"].split(":", 1)[1])]
+        on = [sc.get("id") for sc in self.shortcuts if toggle_key(sc) and toggles.get(toggle_key(sc))]
+        cur = self.pcs[self.active] if self.pcs else {"name": "", "remote": False}
+        host = cur["name"] if (cur["remote"] or self.local_named) else (s.get("host") or cur["name"] or "PC")
+        via = (cur.get("via") or getattr(self.agent, "via", "")) if cur["remote"] else "USB"
         return {
-            "t": "st", "lt": local_time, "host": s.get("host") or "PC",
+            "t": "st", "lt": local_time, "host": host, "via": via,
             "cpu": pc.get("cpu"), "ct": pc.get("cpuTemp"), "cn": short_cpu(pc.get("cpuName")),
             "gpu": gpu.get("util"), "gt": gpu.get("temp"), "gn": (gpu.get("name") or "").replace("NVIDIA ", ""),
             "gs": short_gpu(gpu.get("name")),
@@ -720,23 +1083,40 @@ class Bridge:
         resync = self.need_resync
         jobs = [
             ("config", 2, self.load_config),
-            ("quotas", 10 if self.page == QUOTAS_PAGE else 30, self.msg_quotas),
             ("state", 1, self.msg_state),
+            ("quotas", 10 if self.page == QUOTAS_PAGE else 30, self.msg_quotas),
             ("work", 3, self.msg_work),
         ]
+        if self.is_remote():
+            jobs.append(("rsc", 15, self.msg_remote_shortcuts))
         if self.page == PROCS_PAGE or resync:
             jobs.append(("procs", 2, self.msg_procs))
+        active = self.active
         for key, every, fn in jobs:
             if not self.due(key, every):
                 continue
             try:
                 msg = fn()
             except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
-                log(f"{key}: agent not reachable ({e})")
+                if key == "state" and self.pcs and self.pcs[active]["ok"] is not False:
+                    log(f"{key}: agent not reachable ({e})")
+                elif key != "state":
+                    log(f"{key}: agent not reachable ({e})")
+                if key == "state":
+                    self.set_ok(active, False)
+                    for k in ("quotas", "work", "rsc", "procs"):  # don't wait on every other request too
+                        self.next[k] = time.monotonic() + 3
                 self.next[key] = time.monotonic() + 3
+                if key == "state":
+                    break
                 continue
+            if key == "state":
+                self.set_ok(active, True)
             if msg:
                 self.send(msg)
+        pcs = self.msg_pcs(force=resync and len(self.pcs) > 1)
+        if pcs:
+            self.send(pcs)
         # weather: every 10 minutes (retry after a minute), resent on resync and every minute
         if self.weather_msg is None or time.time() - self.weather_at > 600:
             if self.due("wx", 60):
@@ -757,6 +1137,8 @@ class Bridge:
     def run(self):
         threading.Thread(target=self.reader, daemon=True).start()
         threading.Thread(target=self.serve_control, daemon=True).start()
+        if len(self.pcs) > 1:
+            threading.Thread(target=self.check_pcs, daemon=True).start()
         while True:
             if not self.ser:
                 try:
@@ -821,6 +1203,10 @@ class Bridge:
                         msg = {"t": "toast", "m": q.get("m", ""), "ms": int(q.get("ms", 3000))}
                     elif u.path == "/bl":
                         msg = {"t": "bl", "v": int(q.get("v", 255))}
+                    elif u.path == "/pc":
+                        bridge.switch_pc(int(q.get("n", 0)))
+                        return self.reply(200, json.dumps({"active": bridge.active,
+                                                           "names": [p["name"] for p in bridge.pcs]}).encode())
                     else:
                         return self.reply(404, b"{}")
                     ok = bridge.send(msg)
@@ -831,7 +1217,76 @@ class Bridge:
         ThreadingHTTPServer(("127.0.0.1", self.args.ctl_port), Handler).serve_forever()
 
 
-def main():
+def cmd_pair(args):
+    d = load_computers(args.computers)
+    try:
+        got = claim_pairing(args.link)
+    except (ValueError, PermissionError, OSError) as e:
+        print("Pairing failed:", e, file=sys.stderr)
+        return 1
+    name = (args.name or got["pc"]).strip()[:20]
+    others = [e for e in d["remote"] if e.get("fingerprint") != got["fingerprint"]]  # pairing again replaces it
+    if name == local_name(d) or any(e["name"] == name for e in others):
+        print(f"A computer is already called {name!r}: choose another with --name", file=sys.stderr)
+        return 1
+    if len(others) >= MAX_COMPUTERS - 1:
+        print(f"The display shows at most {MAX_COMPUTERS} computers: forget one first", file=sys.stderr)
+        return 1
+    others.append({"name": name, "pc": got["pc"], "hosts": got["hosts"], "port": got["port"],
+                   "token": got["token"], "fingerprint": got["fingerprint"]})
+    d["remote"] = others
+    save_computers(args.computers, d)
+    print(f"Paired with {got['pc']} as {name!r} (reached at {got['found_at']}); saved in {args.computers}")
+    print("Restart the bridge to show it: systemctl --user restart phonebox-cyd")
+    return 0
+
+
+def cmd_list(args):
+    d = load_computers(args.computers)
+    print(f"0  {local_name(d)}  (this PC, USB)" + ("  <- on screen" if not d["active"] else ""))
+    for i, e in enumerate(d["remote"], 1):
+        mark = "  <- on screen" if d["active"] == e["name"] else ""
+        print(f"{i}  {e['name']}  ({e.get('pc')}: {', '.join(e.get('hosts') or [])} port {e.get('port')}){mark}")
+    return 0
+
+
+def cmd_forget(args):
+    d = load_computers(args.computers)
+    left = [e for e in d["remote"] if e["name"] != args.name]
+    if len(left) == len(d["remote"]):
+        print(f"No paired computer called {args.name!r}", file=sys.stderr)
+        return 1
+    d["remote"] = left
+    if d["active"] == args.name:
+        d["active"] = ""
+    save_computers(args.computers, d)
+    print(f"Forgot {args.name!r}. It still lists the display among its phones: disconnect it there to revoke the key.")
+    return 0
+
+
+def cmd_rename(args):
+    d = load_computers(args.computers)
+    new = args.new.strip()[:20]
+    names = [local_name(d)] + [e["name"] for e in d["remote"]]
+    if not new or new in names:
+        print(f"{new!r} is empty or already used", file=sys.stderr)
+        return 1
+    if args.old == local_name(d):
+        d["local"]["name"] = new
+    else:
+        e = next((e for e in d["remote"] if e["name"] == args.old), None)
+        if not e:
+            print(f"No computer called {args.old!r}", file=sys.stderr)
+            return 1
+        e["name"] = new
+    if d["active"] == args.old:
+        d["active"] = new
+    save_computers(args.computers, d)
+    print(f"{args.old!r} is now {new!r}")
+    return 0
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", default="auto",
                     help="serial port of the CYD, e.g. /dev/ttyUSB0 or COM5 (default: the first CH340/CP2102 found)")
@@ -839,12 +1294,26 @@ def main():
     ap.add_argument("--agent", default="http://127.0.0.1:8765", type=loopback_url,
                     help="PhoneBox agent's address on this PC (default: %(default)s)")
     ap.add_argument("--config", default=DEFAULT_CONFIG, help="PhoneBox config.json (shortcuts, weather, language)")
+    ap.add_argument("--computers", default=DEFAULT_COMPUTERS,
+                    help="the paired computers and their keys (default: %(default)s)")
     ap.add_argument("--lang", default="auto", choices=("auto",) + LANGS,
                     help="display language; auto = PhoneBox's language, then the system locale")
     ap.add_argument("--ctl-port", type=int, default=8781, help="local control port (127.0.0.1 only)")
     ap.add_argument("--shot-dir", default="/tmp", help="where /shot also saves cyd_shot.png")
     ap.add_argument("--demo", action="store_true", help="made-up data, no PhoneBox needed (for screenshots)")
-    args = ap.parse_args()
+    sub = ap.add_subparsers(dest="cmd", metavar="{pair,list,forget,rename}")
+    p = sub.add_parser("pair", help="pair another computer from its Wi-Fi pairing link")
+    p.add_argument("link", help="the link of its \"Pair a phone over Wi-Fi\" window (quote it: it contains & and #)")
+    p.add_argument("--name", help="name on the display (default: the computer's own name)")
+    sub.add_parser("list", help="list the computers")
+    p = sub.add_parser("forget", help="forget a paired computer")
+    p.add_argument("name")
+    p = sub.add_parser("rename", help="rename a computer on the display (this PC too)")
+    p.add_argument("old")
+    p.add_argument("new")
+    args = ap.parse_args(argv)
+    if args.cmd:
+        return {"pair": cmd_pair, "list": cmd_list, "forget": cmd_forget, "rename": cmd_rename}[args.cmd](args)
     log("PhoneBox -> CYD bridge started" + (" (demo data)" if args.demo else ""))
     Bridge(args).run()
 

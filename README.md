@@ -1,7 +1,8 @@
 # PhoneBox CYD
 
 The [PhoneBox](https://github.com/ersinkoc/phonebox) panel on a ~$15 **ESP32 "Cheap Yellow Display"**
-(ESP32-2432S028R, 2.8" 320×240 touchscreen). Same data as the phone, over USB, no Wi-Fi.
+(ESP32-2432S028R, 2.8" 320×240 touchscreen). Same data as the phone, over USB, no Wi-Fi on the display. It can show
+[other computers](#several-computers) too, and switch between them with a tap.
 
 An unofficial add-on: it is not part of PhoneBox and is not maintained by its author. It is listed among PhoneBox's
 [community add-ons](https://github.com/ersinkoc/phonebox#community-add-ons).
@@ -11,7 +12,7 @@ An unofficial add-on: it is not part of PhoneBox and is not maintained by its au
 | ![Home](docs/screenshots/0-home.png) | ![AI quotas](docs/screenshots/1-quotas.png) |
 | ![Sessions and GitHub](docs/screenshots/2-sessions.png) | ![System](docs/screenshots/3-system.png) |
 | ![Processes](docs/screenshots/4-processes.png) | ![Shortcuts](docs/screenshots/5-shortcuts.png) |
-| ![Music](docs/screenshots/6-music.png) | |
+| ![Music](docs/screenshots/6-music.png) | ![Choosing a computer](docs/screenshots/7-computers.png) |
 
 *Screenshots taken from the display itself, with the bridge's `--demo` data.*
 
@@ -21,6 +22,7 @@ PhoneBox agent (127.0.0.1:8765) ──HTTP──▶ bridge (Python) ──USB se
                 └──── media, volume, ◀──────┘      └──── touches: play/pause, ─┘
                       shortcuts                          volume, shortcuts, sort
 Open-Meteo (the city set in PhoneBox) ──▶ bridge
+other computers' PhoneBox (HTTPS :8766, optional) ◀──▶ bridge
 ```
 
 A small Python bridge runs next to the PhoneBox agent, reads the same local API the panel uses and sends it to the
@@ -31,8 +33,8 @@ display as JSON lines over the USB cable. The display has no network access and 
 Seven fixed pages, swiped left and right like on the phone. The firmware does not follow the layout you set up in
 PhoneBox: each page is drawn for 320×240.
 
-1. **Home**: link state and Claude usage, clock, date, weather, now playing with prev/play/next, CPU/GPU/RAM/network
-   tiles with sparklines.
+1. **Home**: link state and Claude usage (tap it to choose another computer), clock, date, weather, now playing
+   with prev/play/next, CPU/GPU/RAM/network tiles with sparklines.
 2. **AI quotas**: Claude limits as rings, reset time and an "at this pace" projection (rotates when there are more
    than two limits).
 3. **Sessions + GitHub**: Claude Code sessions with status and time; review requests and your pull requests.
@@ -49,7 +51,8 @@ Text is in **English** or **Italian**: the bridge follows PhoneBox's display lan
 
 - An **ESP32-2432S028R** with the ILI9341 panel. Developed and tested on the "2USB" version (micro-USB + USB-C).
   Single-USB boards usually need a different display driver: see the comment in `platformio.ini`.
-- [PhoneBox](https://github.com/ersinkoc/phonebox) running on the same PC. Tested with **PhoneBox 0.11.0**.
+- [PhoneBox](https://github.com/ersinkoc/phonebox) running on the same PC (and, to show them too, on the other
+  computers). Tested with **PhoneBox 0.11.0**.
 - Python 3 with `pyserial`. The bridge is plain Python and should run on macOS and Windows too, but it has only
   been tested on Linux.
 
@@ -61,10 +64,12 @@ Prebuilt image (from the Releases page), written at offset 0:
 
 ```sh
 pip install esptool
-esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 921600 write_flash 0x0 phonebox-cyd-1.1.0-merged.bin
+esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 921600 write_flash 0x0 phonebox-cyd-1.2.0-merged.bin
 ```
 
-(on Windows the port is `COM5` or similar; on macOS `/dev/cu.usbserial-*`).
+(on Windows the port is `COM5` or similar; on macOS `/dev/cu.usbserial-*`). The image covers the whole start of the
+flash, so it also resets what the board stored (touch calibration, gamma, language); `pio run -t upload` below
+keeps them.
 
 Or build it yourself with [PlatformIO](https://platformio.org/):
 
@@ -93,8 +98,8 @@ python3 bridge/phonebox_cyd_bridge.py --port COM5  # or name the port
 ```
 
 Options: `--lang=en|it`, `--port`, `--config` (PhoneBox's `config.json`, found by default on Linux, macOS and
-Windows), `--agent` (default `http://127.0.0.1:8765`, this PC only), `--ctl-port`, `--demo`. For the systemd service put them in a
-drop-in: `systemctl --user edit phonebox-cyd`, then
+Windows), `--agent` (default `http://127.0.0.1:8765`, this PC only), `--computers` (the paired computers, see below),
+`--ctl-port`, `--demo`. For the systemd service put them in a drop-in: `systemctl --user edit phonebox-cyd`, then
 
 ```ini
 [Service]
@@ -106,6 +111,36 @@ Only one program can hold the serial port: stop the bridge (`systemctl --user st
 ### Try it without PhoneBox
 
 `--demo` sends made-up data (the screenshots above), so you can check the display before installing anything else.
+
+## Several computers
+
+The display can also show other computers that run PhoneBox, the way a phone paired over Wi-Fi does: tap the
+header on the Home page (`● asus ↓ · USB`) and pick one. The list shows whether each answers (green, red, or grey
+when not checked yet); the bridge remembers the choice across restarts. The display stays plugged into this PC: the
+bridge here fetches the other computer's data and sends its commands (media, volume, shortcuts) there.
+
+On the other computer, turn on PhoneBox's Wi-Fi (Settings › General › Wi-Fi & Tailscale › **Let the phone connect
+without the USB cable**, **Save**, then **Restart to apply**). Click **Pair a phone over Wi-Fi** and copy the
+pairing link with the window's copy button (the QR code holds the same link). Then, on this PC, within 5 minutes
+(a link works once):
+
+```sh
+python3 bridge/phonebox_cyd_bridge.py pair 'https://ersinkoc.github.io/phonebox/pair/#v=1&pc=…' --name minipc
+systemctl --user restart phonebox-cyd
+```
+
+Without a browser on the other computer (a headless server), the same link comes from its local API:
+`curl -s -X POST http://127.0.0.1:8765/api/pair/start` (the `link` field).
+
+- The two computers need to reach each other: same network, or [Tailscale](https://tailscale.com) on both (PhoneBox
+  offers its Tailscale address too). All of the other computer's addresses are tried at once; the first that
+  answers with the paired certificate is used.
+- `list`, `rename OLD NEW` (this PC too: it is listed first) and `forget NAME` manage the list; up to 6 computers
+  in all. Restart the bridge after a change.
+- The other computer lists the display among its phones as "PhoneBox CYD".
+  Disconnecting a phone there rotates its Wi-Fi key, so the display (and every other phone) has to pair again.
+- Shortcuts come from the computer on screen. The weather and the language stay this PC's, since the display sits
+  here.
 
 ## Touch calibration
 
@@ -127,29 +162,38 @@ The bridge listens on `127.0.0.1:8781` only, for testing and diagnostics:
 | `/bl?v=0..255` | backlight |
 | `/gamma?n=0..2` | panel gamma preset, stored on the board (default 1, the standard ILI9341 curve) |
 | `/toast?m=text` | short message over the page |
+| `/pc?n=1` | show computer 1 (0 = this PC) |
 
 ## Privacy
 
 - The display talks only to the bridge, over USB.
 - The bridge talks to the PhoneBox agent on this PC: `--agent` accepts only `127.0.0.1`, `localhost` or `::1`.
+- With [other computers](#several-computers) paired, it also talks to their PhoneBox Wi-Fi port (8766) as a paired
+  phone does: HTTPS to their self-signed certificate, pinned to the SHA-256 fingerprint that came with the pairing
+  link and checked before anything is sent (the one-time code included), with their Wi-Fi key as a Bearer token.
+  Every 30 s it asks each one not on screen whether it answers (`/api/wake/macs`, the lightest request a phone may
+  make). Their keys are kept in `~/.config/phonebox-cyd/computers.json`, readable by you only.
 - It reads PhoneBox's `config.json` directly and uses only the shortcuts, the weather location and the language
   from it. That file also holds your integration keys: the bridge does not read or send them.
 - It asks [Open-Meteo](https://open-meteo.com/) for the weather at the coordinates set in PhoneBox's weather
   settings (as the PhoneBox panel itself does): every 10 minutes, a minute later after a failed request, and right
-  away when you change the weather location. Nothing else leaves the PC.
+  away when you change the weather location. Apart from the paired computers above, nothing else leaves the PC.
 - It opens a control port on `127.0.0.1:8781` (see above): taps, toasts, backlight and screenshots of the display,
   for programs on this PC only.
-- Commands from the display are limited to media keys, volume, mute and running shortcuts that exist in your
-  PhoneBox settings.
+- Commands from the display are limited to media keys, volume, mute, running shortcuts that exist in the PhoneBox
+  settings of the computer on screen, and choosing a computer from the paired list.
 
 ## How it works
 
 - **Protocol**: one JSON line per message at 460800 baud. PC → display: `st` (state, every second), `q` quotas,
-  `wk` sessions and GitHub, `pr` processes (only while that page is open), `wx` weather, `sc` shortcuts, `lang`.
-  Display → PC: `hello`, `page`, `media`, `vol`, `mute`, `run`, `sort`, `touch`, `log`.
+  `wk` sessions and GitHub, `pr` processes (only while that page is open), `wx` weather, `sc` shortcuts, `lang`,
+  `pcs` the computers (with two or more). Display → PC: `hello`, `page`, `media`, `vol`, `mute`, `run`, `sort`, `pc`,
+  `touch`, `log`.
 - **Agent API**: the bridge uses the agent's local endpoints (`/api/state`, `/api/quotas`, `/api/work`,
   `/api/procs`, `/api/media/*`, `/api/volume`, `/api/run/*`). They are internal to PhoneBox and may change between
-  versions. The agent answers requests from `127.0.0.1` without a key, so the bridge must run on the same PC.
+  versions. The agent answers requests from `127.0.0.1` without a key, so the bridge must run on the same PC. Other
+  computers are read through their Wi-Fi port, which allows the same endpoints to a paired phone; their shortcuts
+  come from `/api/config` (labels and colors, never the commands).
 - **Screenshots**: reading the panel's memory back is unreliable on this board, so `/shot` forces LVGL to redraw
   everything and copies each block it sends to the panel over the serial port.
 - **Colors**: `PALETTE_VIVID 1` in `src/ui.cpp` uses saturated accents and a pure black background, because the
