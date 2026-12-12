@@ -698,3 +698,61 @@ def test_local_agent_push_sends_json(monkeypatch):
     b.Agent("http://127.0.0.1:8765").push("cyd-computers", {"v": 1}, ttl=20)
     assert seen == {"url": "http://127.0.0.1:8765/api/push/cyd-computers?ttl=20", "data": {"v": 1},
                     "ctype": "application/json", "method": "POST"}
+
+
+def test_add_page_adds_once_and_updates():
+    cfg = {"pages": [{"id": "home", "title": "Home", "widgets": []}], "weather": {"city": "Verona"}}
+    one = b.page_with_widget(json.loads(json.dumps(cfg)), "<p>v1</p>", "Computer")
+    assert [p["id"] for p in one["pages"]] == ["home", "cyd-computers"] and one["weather"] == {"city": "Verona"}
+    page = one["pages"][1]
+    assert page["title"] == "Computer" and page["enabled"] is True
+    assert page["widgets"] == [{"id": "cyd-computers", "type": "html", "x": 0, "y": 0, "w": 12, "h": 6,
+                                "options": {"html": "<p>v1</p>", "transparent": True, "swipe": True}}]
+    page["title"] = "Renamed by you"
+    two = b.page_with_widget(one, "<p>v2</p>", "Computer")
+    assert [p["id"] for p in two["pages"]] == ["home", "cyd-computers"]
+    assert two["pages"][1]["title"] == "Renamed by you"
+    assert two["pages"][1]["widgets"][0]["options"]["html"] == "<p>v2</p>"
+
+
+def test_add_page_puts_the_settings_back_with_their_version(tmp_path, monkeypatch, capsys):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    store = {"cfg": {"pages": [{"id": "home", "title": "Home", "widgets": []}], "lan": {"key": None}}, "puts": []}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = json.dumps(store["cfg"]).encode()
+            self.send_response(200)
+            self.send_header("X-Config-Version", "42")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            store["puts"].append((self.headers["X-Config-Version"], self.headers["Content-Type"], data))
+            store["cfg"] = data
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        assert b.main(["--agent", url, "--lang", "en", "add-page"]) == 0
+        assert b.main(["--agent", url, "--lang", "en", "add-page"]) == 0
+    finally:
+        srv.shutdown()
+    assert len(store["puts"]) == 2
+    version, ctype, cfg = store["puts"][-1]
+    assert version == "42" and ctype == "application/json" and cfg["lan"] == {"key": None}
+    assert [p["id"] for p in cfg["pages"]] == ["home", "cyd-computers"]
+    assert cfg["pages"][1]["title"] == "Computers"
+    assert "phonebox.on('push'" in cfg["pages"][1]["widgets"][0]["options"]["html"]
+    assert "Computers" in capsys.readouterr().out

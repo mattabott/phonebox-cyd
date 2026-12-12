@@ -83,6 +83,7 @@ LANGS = ("en", "it")
 TEXT = {
     "en": {
         "now": "now", "min": "min", "h": "h", "d": "d", "ago": "{} ago", "just_now": "just now",
+        "computers_page": "Computers",
         "days3": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], "today": "",  # "Today" is too wide for the forecast
         "resets": "{day} {hm} · in {span}",
         "pace_full": "At this pace:\nfull in {span}", "pace_ok": "At this pace:\n~{pct}% at reset",
@@ -94,6 +95,7 @@ TEXT = {
         "quota": {"Weekly": "Weekly", "Session": "Session", "Daily": "Daily", "Monthly": "Monthly"},
     },
     "it": {
+        "computers_page": "Computer",
         "now": "ora", "min": "min", "h": "h", "d": "g", "ago": "{} fa", "just_now": "adesso",
         "days3": ["lun", "mar", "mer", "gio", "ven", "sab", "dom"], "today": "oggi",
         "resets": "{day} {hm} · tra {span}",
@@ -1346,6 +1348,48 @@ def cmd_pair(args):
     return 0
 
 
+PANEL_HTML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "panel", "computers.html")
+
+
+def page_with_widget(cfg, html, title):
+    """PhoneBox settings with the page "Computers" (one full-size Custom HTML widget): added at the end, or, when it is
+    there already, its widget updated and the rest (title, icon, place) left as you set it."""
+    widget = {"id": PANEL_KEY, "type": "html", "x": 0, "y": 0, "w": 12, "h": 6,
+              "options": {"html": html, "transparent": True, "swipe": True}}
+    pages = cfg.setdefault("pages", [])
+    for page in pages:
+        if page.get("id") == PANEL_KEY:
+            page["widgets"] = [widget]
+            return cfg
+    pages.append({"id": PANEL_KEY, "title": title, "icon": "\U0001f5a5\ufe0f", "enabled": True, "widgets": [widget]})
+    return cfg
+
+
+def cmd_add_page(args):
+    """Adds the page "Computers" to this PC's PhoneBox (its settings API, as the settings page saves them)."""
+    with open(PANEL_HTML, encoding="utf-8") as f:
+        html = f.read()
+    base = args.agent.rstrip("/")
+    with urllib.request.urlopen(base + "/api/settings", timeout=6) as r:
+        version = r.headers.get("X-Config-Version")
+        cfg = json.loads(r.read().decode("utf-8"))
+    lang = pick_lang(args.lang, (cfg.get("display") or {}).get("language"))
+    title = TEXT[lang]["computers_page"]
+    cfg = page_with_widget(cfg, html, title)
+    headers = {"Content-Type": "application/json"}
+    if version:
+        headers["X-Config-Version"] = version  # PhoneBox refuses the save if the settings changed in between
+    req = urllib.request.Request(base + "/api/settings", data=json.dumps(cfg).encode(), headers=headers, method="PUT")
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except urllib.error.HTTPError as e:
+        sys.exit(f"PhoneBox did not save the page: {e.code} {e.read().decode('utf-8', 'replace')[:200]}")
+    page = next(p for p in cfg["pages"] if p.get("id") == PANEL_KEY)
+    print(f"Page \"{page.get('title')}\" is in PhoneBox's pages; the phone shows it at its next reload.")
+    return 0
+
+
 def cmd_list(args):
     d = load_computers(args.computers)
     print(f"0  {local_name(d)}  (this PC, USB)" + ("  <- on screen" if not d["active"] else ""))
@@ -1408,7 +1452,7 @@ def main(argv=None):
     ap.add_argument("--demo", action="store_true", help="made-up data, no PhoneBox needed (for screenshots)")
     ap.add_argument("--no-panel", action="store_true",
                     help="don't push every computer to this PC's PhoneBox for the phone panel's page")
-    sub = ap.add_subparsers(dest="cmd", metavar="{pair,list,forget,rename}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{pair,list,forget,rename,add-page}")
     p = sub.add_parser("pair", help="pair another computer from its Wi-Fi pairing link")
     p.add_argument("link", help="the link of its \"Pair a phone over Wi-Fi\" window (quote it: it contains & and #)")
     p.add_argument("--name", help="name on the display (default: the computer's own name)")
@@ -1418,9 +1462,11 @@ def main(argv=None):
     p = sub.add_parser("rename", help="rename a computer on the display (this PC too)")
     p.add_argument("old")
     p.add_argument("new")
+    sub.add_parser("add-page", help="add the page with every computer to this PC's PhoneBox (the phone panel)")
     args = ap.parse_args(argv)
     if args.cmd:
-        return {"pair": cmd_pair, "list": cmd_list, "forget": cmd_forget, "rename": cmd_rename}[args.cmd](args)
+        return {"pair": cmd_pair, "list": cmd_list, "forget": cmd_forget, "rename": cmd_rename,
+                "add-page": cmd_add_page}[args.cmd](args)
     log("PhoneBox -> CYD bridge started" + (" (demo data)" if args.demo else ""))
     Bridge(args).run()
 

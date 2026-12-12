@@ -1,0 +1,190 @@
+<!-- PhoneBox CYD: every paired computer on the phone panel. A Custom HTML widget (one page, full size) fed by the
+     pushed value "cyd-computers", which the PhoneBox CYD bridge updates every 2 s.
+     https://github.com/mattabott/phonebox-cyd -->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; color: #e8eef0;
+    font-family: Roboto, system-ui, -apple-system, sans-serif; -webkit-user-select: none; user-select: none; }
+  #g { box-sizing: border-box; height: 100%; padding: 1.5vh 1.2vw 2vh; display: grid; gap: 2.2vh 1.4vw; }
+  .card { position: relative; min-width: 0; min-height: 0; box-sizing: border-box; border-radius: 4.4vh;
+    background: rgba(40, 48, 52, .72); border: .45vh solid transparent; display: flex; flex-direction: column;
+    padding: 3vh 2vw 2.4vh; overflow: hidden; }
+  .card.on { border-color: #00f0c8; }
+  .head { display: flex; align-items: center; gap: 1.2vw; min-width: 0; }
+  .dot { flex: none; width: 2.6vh; height: 2.6vh; border-radius: 50%; background: #5b676c; }
+  .dot.ok { background: #22c55e; } .dot.down { background: #ef4444; }
+  .name { font-size: 6.4vh; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { font-size: 4.2vh; color: #8d9aa0; margin: .6vh 0 0 3.8vh; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  .off { color: #ef4444; font-size: 5vh; margin-top: 3vh; }
+  .m { display: grid; flex: 1; min-height: 0; }
+  .t { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+  .lab { font-size: 3.6vh; font-weight: 700; letter-spacing: .32em; }
+  .val { font-variant-numeric: tabular-nums; font-weight: 700; white-space: nowrap; }
+  .val small { font-size: .45em; font-weight: 400; color: #aab5ba; margin-left: .25em; }
+  .bar { height: .9vh; border-radius: .45vh; background: #2c3538; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; border-radius: inherit; transition: width .6s; }
+  svg { display: block; width: 100%; overflow: visible; }
+  /* two computers: each card a 2×2 of tiles like Home's, with sparklines */
+  .big .m { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 1.6vh 1.4vw; margin-top: 2.4vh; }
+  .big .t { background: rgba(255, 255, 255, .035); border-radius: 2.8vh; padding: 1.8vh 1.2vw 0; }
+  .big .val { font-size: 8.4vh; line-height: 1.1; }
+  .big .bar { display: none; }
+  .big svg { position: absolute; left: 0; right: 0; bottom: 0; height: 40%; }
+  /* three or four: rows with bars; five or six: rows with numbers */
+  .rows .m { grid-template-rows: repeat(4, 1fr); margin-top: 1.4vh; }
+  .rows .t { display: grid; grid-template-columns: 15vh 1fr 21vh; align-items: center; gap: 1.2vw; }
+  .rows .lab { font-size: 3.2vh; letter-spacing: .2em; }
+  .rows .val { font-size: 4.4vh; text-align: right; }
+  .rows svg, .tiny svg { display: none; }
+  .tiny .t { grid-template-columns: 1fr auto; }
+  .tiny .bar { display: none; }
+  .tiny .name { font-size: 5vh; } .tiny .sub { font-size: 3.4vh; }
+  #empty { display: none; height: 100%; place-items: center; text-align: center; color: #8d9aa0; font-size: 5.5vh;
+    padding: 0 8vw; box-sizing: border-box; }
+</style>
+<div id="g"></div>
+<div id="empty"></div>
+<script>
+  var KEY = 'cyd-computers';
+  var STALE_MS = 15000;        // no update for this long: the bridge stopped
+  var HISTORY = 60;            // sparkline points (2 minutes)
+  var it = /^it/i.test(navigator.language || '');
+  var T = it ? { off: 'non raggiungibile', none: 'Nessun dato: avvia il bridge PhoneBox CYD su questo PC' }
+             : { off: 'not reachable', none: 'No data: start the PhoneBox CYD bridge on this PC' };
+  var METRICS = [
+    { k: 'c', lab: 'CPU', col: '#00f0c8' },
+    { k: 'g', lab: 'GPU', col: '#a3e635' },
+    { k: 'r', lab: 'RAM', col: '#a78bfa' },
+    { k: 'n', lab: it ? 'RETE' : 'NET', col: '#f59e0b' }
+  ];
+  var hist = {};               // name -> {c:[], g:[], r:[], n:[]}
+  var lastAt = null, gotAt = 0, built = '';
+  var g = document.getElementById('g'), empty = document.getElementById('empty');
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function rate(b) {
+    if (b >= 1e6) return [(b / 1e6).toFixed(b >= 1e7 ? 0 : 1), 'MB/s'];
+    if (b >= 1e3) return [Math.round(b / 1e3), 'KB/s'];
+    return [Math.round(b), 'B/s'];
+  }
+  function pick(d) {
+    var x = d && ((d.items && d.items[KEY]) || d[KEY]);
+    if (!x) return null;
+    var v = x.data || x;
+    return v && Array.isArray(v.pcs) ? { at: x.at, v: v } : null;
+  }
+
+  // the cards are rebuilt only when the computers or their number change; values update in place
+  function build(pcs) {
+    var n = pcs.length, cls = n <= 2 ? 'big' : n <= 4 ? 'rows' : 'rows tiny';
+    var cols = n <= 4 ? 2 : 3;
+    g.style.gridTemplateColumns = 'repeat(' + cols + ', 1fr)';
+    g.style.gridTemplateRows = 'repeat(' + Math.ceil(n / cols) + ', 1fr)';
+    g.textContent = '';
+    pcs.forEach(function (p) {
+      var c = el('div', 'card ' + cls), head = el('div', 'head');
+      c.dot = head.appendChild(el('div', 'dot'));
+      c.nm = head.appendChild(el('div', 'name'));
+      c.appendChild(head);
+      c.sub = c.appendChild(el('div', 'sub'));
+      c.off = c.appendChild(el('div', 'off', T.off));
+      c.m = c.appendChild(el('div', 'm'));
+      c.tiles = METRICS.map(function (m) {
+        var t = c.m.appendChild(el('div', 't'));
+        var lab = t.appendChild(el('div', 'lab', m.lab));
+        lab.style.color = m.col;
+        var bar = t.appendChild(el('div', 'bar')), fill = bar.appendChild(el('i'));
+        fill.style.background = m.col;
+        var val = t.appendChild(el('div', 'val'));
+        var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', '0 0 100 30');
+        svg.setAttribute('preserveAspectRatio', 'none');
+        var area = document.createElementNS(svg.namespaceURI, 'path');
+        area.setAttribute('fill', m.col);
+        area.setAttribute('fill-opacity', '.14');
+        var line = document.createElementNS(svg.namespaceURI, 'path');
+        line.setAttribute('fill', 'none');
+        line.setAttribute('stroke', m.col);
+        line.setAttribute('stroke-width', '1.4');
+        line.setAttribute('vector-effect', 'non-scaling-stroke');
+        svg.appendChild(area); svg.appendChild(line);
+        if (n <= 2) t.appendChild(svg);
+        return { val: val, fill: fill, area: area, line: line };
+      });
+      g.appendChild(c);
+    });
+  }
+
+  // a computer that did not answer leaves a gap, not a drop to zero
+  function spark(t, pts, max) {
+    var line = '', area = '', seg = [], step = 100 / (HISTORY - 1), x0 = 100 - (pts.length - 1) * step;
+    function flush() {
+      if (seg.length > 1) {
+        var d = seg.map(function (q, i) { return (i ? 'L' : 'M') + q[0].toFixed(2) + ' ' + q[1].toFixed(2); }).join('');
+        line += d;
+        area += d + 'L' + seg[seg.length - 1][0].toFixed(2) + ' 30L' + seg[0][0].toFixed(2) + ' 30Z';
+      }
+      seg = [];
+    }
+    pts.forEach(function (v, i) {
+      if (v == null) { flush(); return; }
+      seg.push([x0 + i * step, 30 - Math.min(v / max, 1) * 28]);
+    });
+    flush();
+    t.line.setAttribute('d', line);
+    t.area.setAttribute('d', area);
+  }
+
+  function show(p) {
+    if (!p) return;
+    var pcs = p.v.pcs, sig = pcs.map(function (x) { return x.name; }).join('|');
+    var fresh = p.at !== lastAt;
+    lastAt = p.at; gotAt = Date.now();
+    empty.style.display = 'none'; g.style.display = 'grid';
+    if (sig !== built) { build(pcs); built = sig; }
+    pcs.forEach(function (x, i) {
+      var c = g.children[i], h = hist[x.name] || (hist[x.name] = { c: [], g: [], r: [], n: [] });
+      var up = x.ok === 1;
+      c.nm.textContent = x.name;
+      c.sub.textContent = x.via + (up && x.cl != null ? ' · Claude ' + x.cl + '%' : '');
+      c.dot.className = 'dot' + (up ? ' ok' : x.ok === 0 ? ' down' : '');
+      c.classList.toggle('on', !!x.active);
+      c.off.style.display = x.ok === 0 ? '' : 'none';
+      c.m.style.display = x.ok === 0 ? 'none' : '';
+      METRICS.forEach(function (m, j) {
+        var v = up ? x[m.k] : null, hs = h[m.k];
+        if (fresh) { hs.push(v); if (hs.length > HISTORY) hs.shift(); }
+        var t = c.tiles[j], max = 100, pct;
+        if (m.k === 'n') {
+          max = Math.max.apply(null, hs.map(function (q) { return q || 0; }).concat([1]));
+          var r = rate(v || 0);
+          t.val.textContent = up ? r[0] : '--';
+          if (up) t.val.appendChild(el('small', null, r[1]));
+          pct = up ? (v || 0) * 100 / max : 0;
+        } else {
+          t.val.textContent = v == null ? '--' : v;
+          if (v != null) t.val.appendChild(el('small', null, '%'));
+          t.val.style.color = v != null && v >= 90 ? '#ef4444' : '';
+          pct = v || 0;
+        }
+        t.fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+        spark(t, hs, max);
+      });
+    });
+  }
+
+  function stale() {
+    if (gotAt && Date.now() - gotAt < STALE_MS) return;
+    g.style.display = 'none'; empty.style.display = 'grid'; empty.textContent = T.none;
+  }
+
+  phonebox.on('push', function (d) { var p = pick(d); if (p) show(p); else stale(); });
+  if (phonebox.data && phonebox.data.push) show(pick(phonebox.data.push));
+  stale();
+  setInterval(stale, 3000);
+</script>
