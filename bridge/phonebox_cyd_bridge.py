@@ -366,16 +366,10 @@ class RemoteAgent:
         return conn
 
     def _connect(self):
-        """The address that worked last, then all the others at once (a LAN address is often unreachable away from
-        home or behind a VPN): the first that answers with the paired certificate wins."""
-        errors = []
-        if self.host:
-            try:
-                self.conn = self._try(self.host)
-                return self.conn
-            except OSError as e:
-                errors.append(f"{self.host}: {e}")
-        rest = [h for h in self.hosts if h != self.host]
+        """All the addresses at once (a LAN address is often unreachable away from home or behind a VPN): the first
+        that answers with the paired certificate wins."""
+        errors: list = []
+        rest = list(dict.fromkeys(([self.host] if self.host else []) + self.hosts))
         results = queue.Queue()
 
         def attempt(h):
@@ -427,7 +421,11 @@ class RemoteAgent:
                 except (OSError, http.client.HTTPException) as e:
                     conn.close()
                     self.conn = None
-                    if fresh or attempt:
+                    # a kept-alive connection the other side closed: once more on a new one; a timeout or any other
+                    # failure is the computer not answering, and the next request reconnects
+                    closed = isinstance(e, (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError,
+                                          ssl.SSLEOFError, ssl.SSLZeroReturnError))
+                    if fresh or attempt or not closed:
                         raise OSError(f"{self.name}: {e}") from None
                     continue
                 if r.getheader("Connection", "").lower() == "close":
@@ -703,21 +701,36 @@ class Bridge:
             return
         pc = self.pcs[i]
         try:
-            pc["sum"] = summarize_state(pc["agent"].get("/api/state", timeout=3))
-            if time.time() - pc.get("cl_at", 0) > 30:
-                pc["cl_at"] = time.time()
-                pc["cl"] = claude_pct(pc["agent"].get("/api/quotas", timeout=4))
-            pc["ok"] = True
-        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            pc["sum"] = summarize_state(pc["agent"].get("/api/state", timeout=1.5))
+        except Exception as e:  # anything, a malformed reply included: down, and the poller keeps going
             if pc["ok"] is not False:
                 log(f"{pc['name']}: {e}")
             pc["ok"] = False
+            return
+        pc["ok"] = True
+        if time.time() - pc.get("cl_at", 0) > 30:  # the Claude figure; a failure here keeps the last one
+            pc["cl_at"] = time.time()
+            try:
+                pc["cl"] = claude_pct(pc["agent"].get("/api/quotas", timeout=4))
+            except Exception as e:
+                log(f"{pc['name']}: quotas: {e}")
 
     def poll_loop(self, i):
         """Background, one per computer: a slow or absent computer does not delay the others."""
         while True:
             self.poll_pc(i)
             time.sleep(2)
+
+    def all_tick(self):
+        msg = self.msg_all()
+        if msg:
+            self.send(msg)
+
+    def all_loop(self):
+        """Background: the values of every computer reach the display even while the main loop waits on a slow one."""
+        while True:
+            self.all_tick()
+            time.sleep(0.5)
 
     def msg_all(self, force=False):
         """Every computer's values for the page that shows them all; every 2 s, with 2+ computers."""
@@ -1161,9 +1174,10 @@ class Bridge:
         pcs = self.msg_pcs(force=resync and len(self.pcs) > 1)
         if pcs:
             self.send(pcs)
-        everyone = self.msg_all(force=resync)
-        if everyone:
-            self.send(everyone)
+        if resync:  # otherwise all_loop sends it
+            everyone = self.msg_all(force=True)
+            if everyone:
+                self.send(everyone)
         # weather: every 10 minutes (retry after a minute), resent on resync and every minute
         if self.weather_msg is None or time.time() - self.weather_at > 600:
             if self.due("wx", 60):
@@ -1187,6 +1201,7 @@ class Bridge:
         if len(self.pcs) > 1:
             for i in range(len(self.pcs)):
                 threading.Thread(target=self.poll_loop, args=(i,), daemon=True).start()
+            threading.Thread(target=self.all_loop, daemon=True).start()
         while True:
             if not self.ser:
                 try:

@@ -529,3 +529,82 @@ def test_all_message_marks_a_computer_that_stops_answering(tmp_path):
 def test_all_needs_two_computers(tmp_path):
     one = make_bridge({"/api/state": STATE}, computers=str(tmp_path / "none.json"))
     assert one.msg_all(force=True) is None
+
+
+# ---------------------------------------------------------------- review fixes
+def test_a_failed_quotas_request_does_not_mark_the_computer_down(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)  # the remote has no /api/quotas route: get raises KeyError
+    br.pcs[1]["cl"] = 40
+    br.poll_pc(1)
+    assert br.pcs[1]["ok"] is True and br.pcs[1]["cl"] == 40 and br.pcs[1]["sum"]["c"] == round(12.5)
+
+
+def test_an_unexpected_reply_marks_the_computer_down_instead_of_killing_the_poller(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.pcs[1]["agent"].routes["/api/state"] = []  # not an object
+    br.pcs[1]["ok"] = True
+    br.poll_pc(1)
+    assert br.pcs[1]["ok"] is False
+
+
+def test_all_tick_sends_without_the_main_loop(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.ser = SentLog()
+    br.all_tick()
+    assert [m["t"] for m in br.ser.lines] == ["all"]
+    br.all_tick()  # within 2 s: nothing more
+    assert len(br.ser.lines) == 1
+
+
+def test_a_request_that_times_out_is_not_sent_again(tmp_path):
+    """A computer that stops answering costs one timeout, not a timeout plus a reconnect and a second request."""
+    import hashlib
+    import shutil
+    import ssl
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import pytest
+    if not shutil.which("openssl"):
+        pytest.skip("openssl not installed")
+    key, crt = tmp_path / "k.pem", tmp_path / "c.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-keyout", str(key), "-out", str(crt), "-days", "2", "-subj", "/CN=t"],
+                   check=True, capture_output=True)
+    hits = []
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path == "/slow":
+                time.sleep(1.5)
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(crt), str(key))
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(crt.read_text())).hexdigest()
+        a = b.RemoteAgent({"name": "t", "hosts": ["127.0.0.1"], "port": srv.server_address[1], "token": "k",
+                           "fingerprint": fp})
+        assert a.get("/fast") == {}  # a kept-alive connection now exists
+        try:
+            a.get("/slow", timeout=0.3)
+            raise AssertionError("no timeout")
+        except OSError:
+            pass
+        assert hits.count("/slow") == 1
+    finally:
+        srv.shutdown()
