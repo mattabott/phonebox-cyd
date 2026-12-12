@@ -468,7 +468,6 @@ def test_demo_has_two_computers():
     assert {"st", "sc", "pcs"} <= kinds
     st = next(m for m in br.ser.lines if m["t"] == "st")
     assert st["host"] == "laptop" and st["via"] == "Tailscale"
-    assert br.pcs[1]["agent"].get("/api/wake/macs") == {"macs": []}
     br.ser.lines.clear()
     br.switch_pc(0)
     br.poll_pc(1)

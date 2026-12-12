@@ -2,7 +2,7 @@
 
 The [PhoneBox](https://github.com/ersinkoc/phonebox) panel on a ~$15 **ESP32 "Cheap Yellow Display"**
 (ESP32-2432S028R, 2.8" 320×240 touchscreen). Same data as the phone, over USB, no Wi-Fi on the display. It can show
-[other computers](#several-computers) too, and switch between them with a tap.
+[other computers](#several-computers) too: one at a time, switched with a tap, or all of them on one page.
 
 An unofficial add-on: it is not part of PhoneBox and is not maintained by its author. It is listed among PhoneBox's
 [community add-ons](https://github.com/ersinkoc/phonebox#community-add-ons).
@@ -13,6 +13,7 @@ An unofficial add-on: it is not part of PhoneBox and is not maintained by its au
 | ![Sessions and GitHub](docs/screenshots/2-sessions.png) | ![System](docs/screenshots/3-system.png) |
 | ![Processes](docs/screenshots/4-processes.png) | ![Shortcuts](docs/screenshots/5-shortcuts.png) |
 | ![Music](docs/screenshots/6-music.png) | ![Choosing a computer](docs/screenshots/7-computers.png) |
+| ![Every computer](docs/screenshots/8-all-computers.png) | |
 
 *Screenshots taken from the display itself, with the bridge's `--demo` data.*
 
@@ -30,11 +31,15 @@ display as JSON lines over the USB cable. The display has no network access and 
 
 ## Pages
 
-Seven fixed pages, swiped left and right like on the phone. The firmware does not follow the layout you set up in
-PhoneBox: each page is drawn for 320×240.
+Seven fixed pages, swiped left and right like on the phone, plus one with every computer when two or more are
+paired (it comes second). The firmware does not follow the layout you set up in PhoneBox: each page is drawn for
+320×240.
 
 1. **Home**: link state and Claude usage (tap it to choose another computer), clock, date, weather, now playing
    with prev/play/next, CPU/GPU/RAM/network tiles with sparklines.
+   - **Every computer** (only with two or more): a card per computer with CPU, GPU, RAM and network, Claude usage
+     when it has it, and whether it answers. Two computers get bars and sparklines, three or four bars, five or six
+     numbers. Tap a card to show that computer on Home.
 2. **AI quotas**: Claude limits as rings, reset time and an "at this pace" projection (rotates when there are more
    than two limits).
 3. **Sessions + GitHub**: Claude Code sessions with status and time; review requests and your pull requests.
@@ -64,7 +69,7 @@ Prebuilt image (from the Releases page), written at offset 0:
 
 ```sh
 pip install esptool
-esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 921600 write_flash 0x0 phonebox-cyd-1.2.0-merged.bin
+esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 921600 write_flash 0x0 phonebox-cyd-1.3.0-merged.bin
 ```
 
 (on Windows the port is `COM5` or similar; on macOS `/dev/cu.usbserial-*`). The image covers the whole start of the
@@ -117,7 +122,8 @@ Only one program can hold the serial port: stop the bridge (`systemctl --user st
 The display can also show other computers that run PhoneBox, the way a phone paired over Wi-Fi does: tap the
 header on the Home page (`● asus ↓ · USB`) and pick one. The list shows whether each answers (green, red, or grey
 when not checked yet); the bridge remembers the choice across restarts. The display stays plugged into this PC: the
-bridge here fetches the other computer's data and sends its commands (media, volume, shortcuts) there.
+bridge here fetches the other computer's data and sends its commands (media, volume, shortcuts) there. The page
+after Home shows all of them at once.
 
 On the other computer, turn on PhoneBox's Wi-Fi (Settings › General › Wi-Fi & Tailscale › **Let the phone connect
 without the USB cable**, **Save**, then **Restart to apply**). Click **Pair a phone over Wi-Fi** and copy the
@@ -155,7 +161,7 @@ The bridge listens on `127.0.0.1:8781` only, for testing and diagnostics:
 | URL | Does |
 |---|---|
 | `/shot` | PNG of the screen (also saved as `/tmp/cyd_shot.png`) |
-| `/page?n=3` | go to page 3 (0 = Home) |
+| `/page?n=3` | go to page 3 (0 = Home … 6 = Music, 7 = every computer) |
 | `/tap?x=..&y=..[&x2=..&y2=..&ms=..]` | simulated touch; with `x2`/`y2` it becomes a drag |
 | `/ping` | firmware version and free memory |
 | `/cal` | start touch calibration |
@@ -171,8 +177,9 @@ The bridge listens on `127.0.0.1:8781` only, for testing and diagnostics:
 - With [other computers](#several-computers) paired, it also talks to their PhoneBox Wi-Fi port (8766) as a paired
   phone does: HTTPS to their self-signed certificate, pinned to the SHA-256 fingerprint that came with the pairing
   link and checked before anything is sent (the one-time code included), with their Wi-Fi key as a Bearer token.
-  Every 30 s it asks each one not on screen whether it answers (`/api/wake/macs`, the lightest request a phone may
-  make). Their keys are kept in `~/.config/phonebox-cyd/computers.json`, readable by you only.
+  For the page with every computer it reads each one's `/api/state` every 2 s and its `/api/quotas` every 30 s (the
+  one on screen is read as before). Their keys are kept in `~/.config/phonebox-cyd/computers.json`, readable by you
+  only.
 - It reads PhoneBox's `config.json` directly and uses only the shortcuts, the weather location and the language
   from it. That file also holds your integration keys: the bridge does not read or send them.
 - It asks [Open-Meteo](https://open-meteo.com/) for the weather at the coordinates set in PhoneBox's weather
@@ -187,7 +194,7 @@ The bridge listens on `127.0.0.1:8781` only, for testing and diagnostics:
 
 - **Protocol**: one JSON line per message at 460800 baud. PC → display: `st` (state, every second), `q` quotas,
   `wk` sessions and GitHub, `pr` processes (only while that page is open), `wx` weather, `sc` shortcuts, `lang`,
-  `pcs` the computers (with two or more). Display → PC: `hello`, `page`, `media`, `vol`, `mute`, `run`, `sort`, `pc`,
+  `pcs` the computers and `all` their values every 2 s (both with two or more). Display → PC: `hello`, `page`, `media`, `vol`, `mute`, `run`, `sort`, `pc`,
   `touch`, `log`.
 - **Agent API**: the bridge uses the agent's local endpoints (`/api/state`, `/api/quotas`, `/api/work`,
   `/api/procs`, `/api/media/*`, `/api/volume`, `/api/run/*`). They are internal to PhoneBox and may change between
@@ -205,7 +212,7 @@ The bridge listens on `127.0.0.1:8781` only, for testing and diagnostics:
 | Path | What |
 |---|---|
 | `src/main.cpp` | display, touch and calibration, serial protocol, screenshots |
-| `src/ui.cpp` | the seven LVGL pages and their updates |
+| `src/ui.cpp` | the LVGL pages, the computer picker and their updates |
 | `src/i18n.cpp` | English and Italian text |
 | `src/fonts/` | Roboto + Font Awesome icons, generated by `tools/gen_fonts.sh` |
 | `include/lv_conf.h` | LVGL 8.3 configuration |

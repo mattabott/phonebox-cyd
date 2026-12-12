@@ -8,7 +8,7 @@ set in PhoneBox, like on the phone.
 
 Several computers: the bridge can also show other computers that run PhoneBox with Wi-Fi on, like a phone paired
 over Wi-Fi (HTTPS to their port 8766, trusting only their certificate, with their key). Tap the header on the Home
-page to switch. Pair one with the link from its "Pair a phone over Wi-Fi" window:
+page to switch; the page after Home shows them all. Pair one with the link from its "Pair a phone over Wi-Fi" window:
   phonebox_cyd_bridge.py pair 'https://ersinkoc.github.io/phonebox/pair/#v=1&pc=...' [--name minipc]
   phonebox_cyd_bridge.py list | forget NAME | rename OLD NEW      (then restart the bridge)
 
@@ -582,8 +582,6 @@ class DemoAgent:
         if path == "/api/config":  # as other computers send it: without the commands
             return {"config": {"shortcuts": [{k: v for k, v in sc.items() if k != "cmd"} | {"toggle": k == "mute"}
                                              for sc in DEMO_CONFIG["shortcuts"] for k in [sc["id"]]]}}
-        if path == "/api/wake/macs":
-            return {"macs": []}
         raise KeyError(path)
 
     def post(self, path, timeout=6):
