@@ -196,15 +196,23 @@ static bool switching = false;  // a computer was chosen: its first data has not
 static lv_obj_t *pickBox = nullptr;
 static void openPicker();
 static void resetCharts();
+static void layoutTiles();
+static void refreshCards();
 
 static bool mHave = false, mPlaying = false;
 static uint32_t mPos = 0, mDur = 0, mRx = 0;
 
-#define NPAGES 7
+// Logical page ids stay 0..6 as before (the bridge and /page?n= use them); 7 is the page with every computer, shown
+// second in the swipe order and only with 2+ computers.
+#define NPAGES 8
+#define PAGE_ALL 7
 static lv_obj_t *tv;
 static lv_obj_t *tiles[NPAGES];
 static lv_obj_t *dots[NPAGES];
 static int curPage = 0;
+static int order[NPAGES];  // visual column -> logical page id
+static int nVisible = 0;
+static bool allShown = false;
 
 bool ui_link_ok() { return haveSt && (millis() - lastSt) < 5000; }
 
@@ -612,22 +620,185 @@ static void buildMusic(lv_obj_t *p) {
   }
 }
 
-// ================================================================= navigation
-static void updateDots() {
-  for (int i = 0; i < NPAGES; i++) {
-    bool a = i == curPage;
-    lv_obj_set_width(dots[i], a ? 14 : 5);
-    lv_obj_set_style_bg_color(dots[i], lv_color_hex(a ? 0xffffff : 0x4a5559), 0);
+// ================================================================= PAGE 7: EVERY COMPUTER
+// One card per computer: CPU, GPU, RAM, network ({"t":"all"} every 2 s). 2 computers: bars and sparklines;
+// 3-4: bars; 5-6: numbers only. A tap shows that computer on Home.
+static void choosePc(int i);
+struct AllCard {
+  lv_obj_t *box, *dot, *name, *sub, *off;
+  lv_obj_t *lab[4], *bar[4], *val[4], *ch[4];
+  lv_chart_series_t *ser[4];
+};
+static AllCard acd[MAX_PCS];
+static int acCount = -1;
+static lv_obj_t *allTile;
+static float netRing[MAX_PCS][30];
+static int netRi[MAX_PCS];
+static uint8_t allOk[MAX_PCS];
+static int allCl[MAX_PCS];
+static const uint32_t METRIC_COL[4] = {C_TEAL, C_LIME, C_PURPLE, C_ORANGE};
+
+static void buildAll(lv_obj_t *p) { allTile = p; }
+
+static void cardCb(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  choosePc(i);
+  ui_goto_page(0);
+}
+
+static void layoutCards(int n) {
+  lv_obj_clean(allTile);
+  memset(acd, 0, sizeof acd);
+  memset(netRing, 0, sizeof netRing);
+  memset(netRi, 0, sizeof netRi);
+  acCount = n;
+  const TextId names[4] = {T_CPU, T_GPU, T_RAM, T_NET};
+  for (int i = 0; i < n; i++) {
+    AllCard &c = acd[i];
+    int cw, ch, x, y, rowY, rowStep;
+    if (n <= 2) {
+      cw = 154; ch = 220; x = 4 + i * 158; y = 4; rowY = 46; rowStep = 44;
+    } else if (n <= 4) {
+      cw = 154; ch = 104; x = 4 + (i % 2) * 158; y = 4 + (i / 2) * 108; rowY = 36; rowStep = 17;
+    } else {
+      cw = 102; ch = 104; x = 4 + (i % 3) * 105; y = 4 + (i / 3) * 108; rowY = 38; rowStep = 15;
+    }
+    c.box = card(allTile, x, y, cw, ch);
+    lv_obj_add_flag(c.box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(c.box, cardCb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    lv_obj_set_style_border_color(c.box, lv_color_hex(C_TEAL), 0);
+    c.dot = lbl(c.box, &pb_f12, C_DIM, 8, 8, FA(I_CIRCLE));
+    c.name = lbl(c.box, &pb_f16m, C_TXT, 26, 4, "", cw - 34);
+    c.sub = lbl(c.box, &pb_f12, C_DIM, 8, 22, "", cw - 16);
+    c.off = lbl(c.box, &pb_f12, C_RED, 8, rowY + 4, tr(T_NOT_REACHABLE), cw - 16);
+    for (int r = 0; r < 4; r++) {
+      int ry = rowY + r * rowStep;
+      c.lab[r] = lbl(c.box, &pb_f11b, METRIC_COL[r], 8, ry, tr(names[r]));
+      if (n <= 4) {
+        c.bar[r] = bar(c.box, 42, ry + 4, cw - 104, 4, METRIC_COL[r]);
+        c.val[r] = lbl(c.box, &pb_f12, C_TXT, cw - 60, ry - 1, "--", 52, LV_TEXT_ALIGN_RIGHT);
+      } else {
+        c.val[r] = lbl(c.box, &pb_f12, C_TXT, 40, ry - 1, "--", cw - 48, LV_TEXT_ALIGN_RIGHT);
+      }
+      if (n <= 2) {
+        c.ch[r] = chart(c.box, 8, ry + 14, cw - 16, 22, 40);
+        c.ser[r] = lv_chart_add_series(c.ch[r], lv_color_hex(METRIC_COL[r]), LV_CHART_AXIS_PRIMARY_Y);
+        lv_obj_set_style_line_width(c.ch[r], 1, LV_PART_ITEMS);
+        lv_obj_set_style_line_opa(c.ch[r], LV_OPA_70, LV_PART_ITEMS);
+      }
+    }
   }
-  // re-center the row
+}
+
+// names, links, the on-screen border and the reachable state; values come from onAll
+static void refreshCards() {
+  for (int i = 0; i < acCount && i < pcCount; i++) {
+    AllCard &c = acd[i];
+    setTxt(c.name, pcName[i]);
+    char b[48];
+    if (allCl[i] >= 0) snprintf(b, sizeof b, "%s · Claude %d%%", pcVia[i], allCl[i]);
+    else strlcpy(b, pcVia[i], sizeof b);
+    setTxt(c.sub, b);
+    lv_obj_set_style_border_width(c.box, i == pcActive ? 2 : 0, 0);
+    uint8_t ok = allOk[i];
+    setCol(c.dot, ok == 1 ? C_GREEN : ok == 0 ? C_RED : C_DIM);
+    if (ok == 0) lv_obj_clear_flag(c.off, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(c.off, LV_OBJ_FLAG_HIDDEN);
+    for (int r = 0; r < 4; r++) {
+      lv_obj_t *parts[4] = {c.lab[r], c.bar[r], c.val[r], c.ch[r]};
+      for (lv_obj_t *o : parts) {
+        if (!o) continue;
+        if (ok == 0) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+      }
+    }
+  }
+}
+
+static void onAll(JsonDocument &d) {
+  JsonArray l = d["l"].as<JsonArray>();
+  int n = min((int)l.size(), MAX_PCS);
+  if (n < 2) return;
+  if (n != acCount) layoutCards(n);
+  int i = 0;
+  for (JsonObject o : l) {
+    if (i >= n) break;
+    AllCard &c = acd[i];
+    allOk[i] = (uint8_t)(o["ok"] | 2);
+    allCl[i] = o["cl"].isNull() ? -1 : o["cl"].as<int>();
+    if (allOk[i] == 1) {
+      const char *keys[3] = {"c", "g", "r"};
+      for (int r = 0; r < 3; r++) {
+        bool have = !o[keys[r]].isNull();
+        int v = have ? constrain(o[keys[r]].as<int>(), 0, 100) : 0;
+        char b[12];
+        if (have) snprintf(b, sizeof b, "%d%%", v);
+        else strlcpy(b, "--", sizeof b);
+        setTxt(c.val[r], b);
+        setCol(c.val[r], have && v >= 90 ? C_RED : C_TXT);
+        if (c.bar[r]) lv_bar_set_value(c.bar[r], v * 10, LV_ANIM_OFF);
+        if (c.ch[r]) lv_chart_set_next_value(c.ch[r], c.ser[r], have ? v : LV_CHART_POINT_NONE);
+      }
+      // network: download relative to this computer's recent maximum, like the network charts
+      float nd = o["n"] | 0.0f;
+      netRing[i][netRi[i]] = nd;
+      netRi[i] = (netRi[i] + 1) % 30;
+      float mx = 0;
+      for (float v : netRing[i]) mx = max(mx, v);
+      int pct = mx > 0 ? (int)(nd * 100 / mx) : 0;
+      char b[20];
+      fmtRateStr(nd, b, sizeof b);
+      setTxt(c.val[3], b);
+      if (c.bar[3]) lv_bar_set_value(c.bar[3], pct * 10, LV_ANIM_OFF);
+      if (c.ch[3]) lv_chart_set_next_value(c.ch[3], c.ser[3], pct);
+    }
+    i++;
+  }
+  refreshCards();
+}
+
+// ================================================================= navigation
+static void updateDots() {  // one dot per visible page, in swipe order
   int total = 0;
-  for (int i = 0; i < NPAGES; i++) total += (i == curPage ? 14 : 5) + 6;
+  for (int v = 0; v < nVisible; v++) total += (order[v] == curPage ? 14 : 5) + 6;
   total -= 6;
   int x = (320 - total) / 2;
-  for (int i = 0; i < NPAGES; i++) {
-    lv_obj_set_x(dots[i], x);
-    x += (i == curPage ? 14 : 5) + 6;
+  for (int v = 0; v < NPAGES; v++) {
+    if (v >= nVisible) {
+      lv_obj_add_flag(dots[v], LV_OBJ_FLAG_HIDDEN);
+      continue;
+    }
+    bool a = order[v] == curPage;
+    lv_obj_clear_flag(dots[v], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_width(dots[v], a ? 14 : 5);
+    lv_obj_set_style_bg_color(dots[v], lv_color_hex(a ? 0xffffff : 0x4a5559), 0);
+    lv_obj_set_x(dots[v], x);
+    x += (a ? 14 : 5) + 6;
   }
+}
+
+// Places the tiles in swipe order: Home, [every computer], quotas ... music. A hidden tile goes far right, out of the
+// scroll range (LVGL leaves hidden children out of it), so no empty page is left.
+static void layoutTiles() {
+  allShown = pcCount >= 2;
+  nVisible = 0;
+  order[nVisible++] = 0;
+  if (allShown) order[nVisible++] = PAGE_ALL;
+  for (int i = 1; i < PAGE_ALL; i++) order[nVisible++] = i;
+  for (int v = 0; v < nVisible; v++) {
+    lv_obj_t *t = tiles[order[v]];
+    lv_obj_clear_flag(t, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(t, v * 320, 0);
+    ((lv_tileview_tile_t *)t)->dir =
+        (lv_dir_t)((v > 0 ? LV_DIR_LEFT : 0) | (v < nVisible - 1 ? LV_DIR_RIGHT : 0));
+  }
+  if (!allShown) {
+    lv_obj_add_flag(tiles[PAGE_ALL], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(tiles[PAGE_ALL], 9 * 320, 0);
+    if (curPage == PAGE_ALL) curPage = 0;
+  }
+  lv_obj_set_tile(tv, tiles[curPage], LV_ANIM_OFF);
+  updateDots();
 }
 
 static void tvCb(lv_event_t *e) {
@@ -644,6 +815,7 @@ static void tvCb(lv_event_t *e) {
 
 void ui_goto_page(int n) {
   if (n < 0 || n >= NPAGES) return;
+  if (lv_obj_has_flag(tiles[n], LV_OBJ_FLAG_HIDDEN)) return;  // the page with every computer, with only one
   lv_obj_set_tile(tv, tiles[n], LV_ANIM_OFF);
   curPage = n;
   updateDots();
@@ -663,7 +835,7 @@ void ui_init() {
   lv_obj_set_style_bg_opa(tv, LV_OPA_TRANSP, 0);
   lv_obj_set_scrollbar_mode(tv, LV_SCROLLBAR_MODE_OFF);
   void (*builders[NPAGES])(lv_obj_t *) = {buildHome, buildQuotas, buildSessions, buildSystem,
-                                          buildProcs, buildShortcuts, buildMusic};
+                                          buildProcs, buildShortcuts, buildMusic, buildAll};
   for (int i = 0; i < NPAGES; i++) {
     lv_dir_t dir = (lv_dir_t)((i > 0 ? LV_DIR_LEFT : 0) | (i < NPAGES - 1 ? LV_DIR_RIGHT : 0));
     tiles[i] = lv_tileview_add_tile(tv, i, 0, dir);
@@ -678,7 +850,7 @@ void ui_init() {
   for (int i = 0; i < NPAGES; i++) {
     dots[i] = box(lv_layer_top(), 0, 230, 5, 5, 0x4a5559, 3);
   }
-  updateDots();
+  layoutTiles();
 
   // initial state
   char hb[64];
@@ -724,9 +896,8 @@ static void closePicker() {
   }
 }
 
-static void pickCb(lv_event_t *e) {
-  int i = (int)(intptr_t)lv_event_get_user_data(e);
-  closePicker();
+// the picker and a card on the page with every computer both land here
+static void choosePc(int i) {
   if (i < 0 || i >= pcCount) return;
   char b[32];
   snprintf(b, sizeof b, "{\"c\":\"pc\",\"n\":%d}", i);
@@ -737,8 +908,15 @@ static void pickCb(lv_event_t *e) {
     claudePct = -1;
     resetCharts();
     updateHeader();
+    refreshCards();
     ui_toast(pcName[i], 1500);
   }
+}
+
+static void pickCb(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  closePicker();
+  choosePc(i);
 }
 
 static void openPicker() {
@@ -788,6 +966,8 @@ static void onPcs(JsonDocument &d) {
   pcActive = (a >= 0 && a < n) ? a : 0;
   if (pickBox) openPicker();  // refresh the open list
   updateHeader();
+  if ((pcCount >= 2) != allShown) layoutTiles();
+  refreshCards();
 }
 
 static void updateMediaUI() {
@@ -1175,6 +1355,7 @@ void ui_handle(JsonDocument &d) {
   else if (!strcmp(t, "wx")) onWeather(d);
   else if (!strcmp(t, "sc")) onShortcuts(d);
   else if (!strcmp(t, "pcs")) onPcs(d);
+  else if (!strcmp(t, "all")) onAll(d);
 }
 
 // ================================================================= tick

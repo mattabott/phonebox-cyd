@@ -15,6 +15,7 @@ enum TextId {
   T_COMPUTERS,
   T_PC_UNREACHABLE,  // %s = computer name
   T_PC_CONNECTING,   // %s = computer name
+  T_NOT_REACHABLE,
   T_COUNT
 };
 

@@ -11,7 +11,7 @@
 #include "ui.h"
 #include "i18n.h"
 
-#define FW_VERSION "1.2.0"
+#define FW_VERSION "1.3.0"
 #define SERIAL_BAUD 460800
 
 // XPT2046 touch on its own SPI bus (VSPI)

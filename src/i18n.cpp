@@ -13,7 +13,7 @@ static const char *const TEXT[2][T_COUNT] = {
         "Waiting for the PC...", "PC not connected", "Feels like %d°", "Colors: preset %d",
         "Touch calibration", "tap the center of the red cross", "Calibration saved", "Calibration cancelled",
         "hold the screen to calibrate touch", "Release the screen...",
-        "COMPUTERS", "%s not reachable", "Connecting to %s...",
+        "COMPUTERS", "%s not reachable", "Connecting to %s...", "not reachable",
     },
     {
         "MEDIA", "CPU", "GPU", "RAM", "RETE", "In attesa dei dati...", "SESSIONI", "Nessuna sessione", "GITHUB",
@@ -22,7 +22,7 @@ static const char *const TEXT[2][T_COUNT] = {
         "Senza titolo", "In attesa del PC...", "PC non connesso", "Percepiti %d°", "Colori: preset %d",
         "Calibrazione touch", "tocca il centro della croce rossa", "Calibrazione salvata", "Calibrazione annullata",
         "tieni premuto per calibrare il touch", "Rilascia lo schermo...",
-        "COMPUTER", "%s non raggiungibile", "Collegamento a %s...",
+        "COMPUTER", "%s non raggiungibile", "Collegamento a %s...", "non raggiungibile",
     },
 };
 
