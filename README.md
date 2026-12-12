@@ -159,7 +159,8 @@ unplugged; a Custom HTML widget ([`panel/computers.html`](panel/computers.html))
 python3 bridge/phonebox_cyd_bridge.py add-page    # page "Computers" ("Computer" in Italian), at the end
 ```
 
-Run it again after an update to refresh the widget; your title, icon and place for the page stay. Move or rename it
+Run it again after an update to refresh the widget's HTML; what you changed (title, icon, place, the widget's size
+and options) stays. Move or rename it
 in PhoneBox's settings like any page; `--no-panel` stops the push.
 
 ![Every computer on the phone panel](docs/screenshots/9-panel.png)

@@ -756,3 +756,45 @@ def test_add_page_puts_the_settings_back_with_their_version(tmp_path, monkeypatc
     assert cfg["pages"][1]["title"] == "Computers"
     assert "phonebox.on('push'" in cfg["pages"][1]["widgets"][0]["options"]["html"]
     assert "Computers" in capsys.readouterr().out
+
+
+def test_an_unexpected_push_error_does_not_stop_the_panel(tmp_path):
+    import http.client
+    br, _ = two_pc_bridge(tmp_path)
+
+    def garbled(*a, **k):
+        raise http.client.BadStatusLine("garbage")
+    br.pcs[0]["agent"].push = garbled
+    br.panel_tick()  # must not raise
+    assert br.panel_failed is True
+
+
+def test_a_slow_agent_does_not_delay_the_display(tmp_path, monkeypatch):
+    br, _ = two_pc_bridge(tmp_path)
+    br.ser = SentLog()
+    pushed = []
+    br.pcs[0]["agent"].push = lambda *a, **k: pushed.append(a)
+
+    def stop(_):
+        raise StopIteration
+    monkeypatch.setattr(b.time, "sleep", stop)
+    try:
+        br.all_loop()
+    except StopIteration:
+        pass
+    assert [m["t"] for m in br.ser.lines] == ["all"] and pushed == []  # the panel has a thread of its own
+
+
+def test_add_page_keeps_your_changes_to_the_widget():
+    cfg = b.page_with_widget({"pages": []}, "<p>v1</p>", "Computers")
+    page = cfg["pages"][0]
+    w = page["widgets"][0]
+    w.update(x=2, w=10, appearance={"radius": 0})
+    w["options"]["swipe"] = False
+    page["widgets"].append({"id": "clock", "type": "clock", "x": 0, "y": 0, "w": 2, "h": 2})
+    again = b.page_with_widget(cfg, "<p>v2</p>", "Computers")["pages"][0]["widgets"]
+    assert [x["id"] for x in again] == ["cyd-computers", "clock"]
+    assert again[0]["x"] == 2 and again[0]["w"] == 10 and again[0]["appearance"] == {"radius": 0}
+    assert again[0]["options"] == {"html": "<p>v2</p>", "transparent": True, "swipe": False}
+    lost = {"pages": [{"id": "cyd-computers", "title": "Mine", "widgets": []}]}
+    assert b.page_with_widget(lost, "<p>v3</p>", "Computers")["pages"][0]["widgets"][0]["options"]["html"] == "<p>v3</p>"

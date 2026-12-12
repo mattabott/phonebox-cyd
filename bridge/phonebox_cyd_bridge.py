@@ -68,8 +68,8 @@ def default_computers_path():
 
 
 DEFAULT_COMPUTERS = default_computers_path()
-MAX_COMPUTERS = 6
-PANEL_KEY = "cyd-computers"  # the pushed value the phone panel's page "Computers" reads  # this PC + 5 paired ones: what the display's picker shows
+MAX_COMPUTERS = 6  # this PC + 5 paired ones: what the display's picker shows
+PANEL_KEY = "cyd-computers"  # the pushed value the phone panel's page "Computers" reads
 PROCS_PAGE = 4
 QUOTAS_PAGE = 1
 
@@ -740,10 +740,14 @@ class Bridge:
             self.send(msg)
 
     def all_loop(self):
-        """Background: the values of every computer reach the display (and the phone panel) even while the main loop
-        waits on a slow one or the display is unplugged."""
+        """Background: the values of every computer reach the display even while the main loop waits on a slow one."""
         while True:
             self.all_tick()
+            time.sleep(0.5)
+
+    def panel_loop(self):
+        """Background, apart from the display's: a slow or stuck agent delays only the phone panel."""
+        while True:
             self.panel_tick()
             time.sleep(0.5)
 
@@ -786,7 +790,7 @@ class Bridge:
         try:
             self.pcs[0]["agent"].push(PANEL_KEY, msg, ttl=20)
             self.panel_failed = False
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except Exception as e:  # anything (a garbled answer too): logged once, and the panel thread keeps going
             if not self.panel_failed:
                 log("phone panel: could not push to this PC's agent:", e)
             self.panel_failed = True
@@ -1247,6 +1251,7 @@ class Bridge:
             for i in range(len(self.pcs)):
                 threading.Thread(target=self.poll_loop, args=(i,), daemon=True).start()
             threading.Thread(target=self.all_loop, daemon=True).start()
+            threading.Thread(target=self.panel_loop, daemon=True).start()
         while True:
             if not self.ser:
                 try:
@@ -1354,13 +1359,24 @@ PANEL_HTML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 
 def page_with_widget(cfg, html, title):
     """PhoneBox settings with the page "Computers" (one full-size Custom HTML widget): added at the end, or, when it is
-    there already, its widget updated and the rest (title, icon, place) left as you set it."""
+    there already, only the widget's HTML updated; what you changed (title, icon, place, the widget's size and options,
+    other widgets) stays."""
     widget = {"id": PANEL_KEY, "type": "html", "x": 0, "y": 0, "w": 12, "h": 6,
               "options": {"html": html, "transparent": True, "swipe": True}}
-    pages = cfg.setdefault("pages", [])
+    if not isinstance(cfg.get("pages"), list):
+        cfg["pages"] = []
+    pages = cfg["pages"]
     for page in pages:
         if page.get("id") == PANEL_KEY:
-            page["widgets"] = [widget]
+            widgets = page.get("widgets") if isinstance(page.get("widgets"), list) else []
+            page["widgets"] = widgets
+            mine = next((w for w in widgets if w.get("id") == PANEL_KEY), None)
+            if mine is None:
+                widgets.insert(0, widget)
+            else:
+                if not isinstance(mine.get("options"), dict):
+                    mine["options"] = {}
+                mine["options"]["html"] = html
             return cfg
     pages.append({"id": PANEL_KEY, "title": title, "icon": "\U0001f5a5\ufe0f", "enabled": True, "widgets": [widget]})
     return cfg
