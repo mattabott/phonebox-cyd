@@ -242,6 +242,26 @@ def toggle_key(sc):
     return sc.get("id") if sc.get("toggle") else None
 
 
+def summarize_state(s):
+    """The four values of a computer's card on the page with every computer: CPU %, GPU %, RAM %, download B/s."""
+    pc = s.get("pc") or {}
+    gpu = (pc.get("gpu") or {}).get("util")
+    total = pc.get("ramTotalGb") or 0
+    used = pc.get("ramUsedGb")
+    return {"c": None if pc.get("cpu") is None else round(pc["cpu"]),
+            "g": None if gpu is None else round(gpu),
+            "r": round(used * 100 / total) if total and used is not None else None,
+            "n": round(pc.get("netDownBps") or 0)}
+
+
+def claude_pct(q):
+    """The first Claude limit's percentage (the header's figure), or None without quotas."""
+    provs = q.get("providers") or []
+    prov = next((p for p in provs if p.get("id") == "claude"), provs[0] if provs else None)
+    limits = (prov or {}).get("limits") or []
+    return int(round(limits[0].get("percent") or 0)) if limits else None
+
+
 # ------------------------------------------------------------------ minimal PNG writer (no dependencies)
 def write_png(path, w, h, rgb):
     raw = b"".join(b"\x00" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
@@ -586,6 +606,7 @@ class Bridge:
         self.local_named = False
         self.pcs_sent = 0
         self.pcs_sig = None
+        self.all_sent = 0.0
         self.remote_sc_sig = None
         self.load_pcs()
         self.lang = pick_lang(getattr(args, "lang", "auto"), None)
@@ -677,21 +698,42 @@ class Bridge:
         self.pcs_sig, self.pcs_sent = sig, time.time()
         return msg
 
-    def check_pcs(self):
-        """Background: whether the computers not on screen answer (a light request), every 30 s."""
+    def poll_pc(self, i):
+        """One reading of a computer not on screen (the main loop reads the one on screen): its values for the page with
+        every computer, whether it answers, and its Claude usage at most every 30 s."""
+        if i == self.active or not 0 <= i < len(self.pcs):
+            return
+        pc = self.pcs[i]
+        try:
+            pc["sum"] = summarize_state(pc["agent"].get("/api/state", timeout=3))
+            if time.time() - pc.get("cl_at", 0) > 30:
+                pc["cl_at"] = time.time()
+                pc["cl"] = claude_pct(pc["agent"].get("/api/quotas", timeout=4))
+            pc["ok"] = True
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            if pc["ok"] is not False:
+                log(f"{pc['name']}: {e}")
+            pc["ok"] = False
+
+    def poll_loop(self, i):
+        """Background, one per computer: a slow or absent computer does not delay the others."""
         while True:
-            for i, pc in enumerate(list(self.pcs)):
-                if i == self.active or len(self.pcs) < 2:
-                    continue
-                try:
-                    pc["agent"].get("/api/wake/macs", timeout=3)
-                    ok = True
-                except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
-                    if pc["ok"] is not False:
-                        log(f"{pc['name']}: {e}")
-                    ok = False
-                pc["ok"] = ok
-            time.sleep(30)
+            self.poll_pc(i)
+            time.sleep(2)
+
+    def msg_all(self, force=False):
+        """Every computer's values for the page that shows them all; every 2 s, with 2+ computers."""
+        if len(self.pcs) < 2 or (not force and time.time() - self.all_sent < 2):
+            return None
+        rows = []
+        for pc in self.pcs:
+            ok = 1 if pc["ok"] else 0 if pc["ok"] is False else 2
+            row = {"ok": ok}
+            if ok == 1 and pc.get("sum"):
+                row.update(pc["sum"], cl=pc.get("cl"))
+            rows.append(row)
+        self.all_sent = time.time()
+        return {"t": "all", "l": rows}
 
     # ---------------- serial
     def find_port(self):
@@ -929,6 +971,8 @@ class Bridge:
         toggles = s.get("toggles") or {}
         on = [sc.get("id") for sc in self.shortcuts if toggle_key(sc) and toggles.get(toggle_key(sc))]
         cur = self.pcs[self.active] if self.pcs else {"name": "", "remote": False}
+        if self.pcs:
+            cur["sum"] = summarize_state(s)
         host = cur["name"] if (cur["remote"] or self.local_named) else (s.get("host") or cur["name"] or "PC")
         via = (cur.get("via") or getattr(self.agent, "via", "")) if cur["remote"] else "USB"
         return {
@@ -977,6 +1021,8 @@ class Bridge:
                 reset = lim["resetDescription"]
             out.append({"n": quota_label(lim.get("label"), self.lang), "p": pct, "r": reset, "pace": pace, "w": warn})
         self.claude_pct = out[0]["p"] if out else None
+        if self.pcs:
+            self.pcs[self.active]["cl"] = self.claude_pct
         return {"t": "q", "prov": prov.get("name") or "Claude", "plan": prov.get("plan") or "",
                 "upd": fmt_ago(prov.get("updatedAt"), self.lang), "l": out, "cl": self.claude_pct}
 
@@ -1117,6 +1163,9 @@ class Bridge:
         pcs = self.msg_pcs(force=resync and len(self.pcs) > 1)
         if pcs:
             self.send(pcs)
+        everyone = self.msg_all(force=resync)
+        if everyone:
+            self.send(everyone)
         # weather: every 10 minutes (retry after a minute), resent on resync and every minute
         if self.weather_msg is None or time.time() - self.weather_at > 600:
             if self.due("wx", 60):
@@ -1138,7 +1187,8 @@ class Bridge:
         threading.Thread(target=self.reader, daemon=True).start()
         threading.Thread(target=self.serve_control, daemon=True).start()
         if len(self.pcs) > 1:
-            threading.Thread(target=self.check_pcs, daemon=True).start()
+            for i in range(len(self.pcs)):
+                threading.Thread(target=self.poll_loop, args=(i,), daemon=True).start()
         while True:
             if not self.ser:
                 try:

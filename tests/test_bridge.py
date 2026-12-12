@@ -15,8 +15,10 @@ class FakeAgent:
     def __init__(self, routes):
         self.routes = routes
         self.posts = []
+        self.gets = []
 
     def get(self, path, timeout=4):
+        self.gets.append(path)
         return json.loads(json.dumps(self.routes[path.split("?")[0]]))
 
     def post(self, path, timeout=6):
@@ -467,3 +469,64 @@ def test_demo_has_two_computers():
     st = next(m for m in br.ser.lines if m["t"] == "st")
     assert st["host"] == "laptop" and st["via"] == "Tailscale"
     assert br.pcs[1]["agent"].get("/api/wake/macs") == {"macs": []}
+    br.ser.lines.clear()
+    br.switch_pc(0)
+    br.poll_pc(1)
+    br.step()
+    alls = [m for m in br.ser.lines if m["t"] == "all"]
+    assert alls and len(alls[-1]["l"]) == 2 and alls[-1]["l"][1]["ok"] == 1
+
+
+# ---------------------------------------------------------------- the page with every computer
+def test_summarize_state():
+    s = {"pc": {"cpu": 12.6, "gpu": {"util": 33.4}, "ramUsedGb": 3, "ramTotalGb": 12, "netDownBps": 1500.7}}
+    assert b.summarize_state(s) == {"c": 13, "g": 33, "r": 25, "n": 1501}
+
+
+def test_summarize_state_without_gpu():
+    assert b.summarize_state({"pc": {"cpu": 5, "ramUsedGb": 1, "ramTotalGb": 0}}) == {"c": 5, "g": None, "r": None, "n": 0}
+
+
+def test_claude_pct():
+    q = {"providers": [{"id": "codex", "limits": [{"percent": 5}]}, {"id": "claude", "limits": [{"percent": 41.6}]}]}
+    assert b.claude_pct(q) == 42
+    assert b.claude_pct({"providers": []}) is None
+
+
+def test_all_uses_the_main_loop_reading_for_the_computer_on_screen(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.msg_state()
+    assert br.pcs[0]["sum"]["c"] == round(12.5)
+    local = br.pcs[0]["agent"]
+    n = len(local.gets)
+    br.poll_pc(0)  # on screen: the main loop reads it, the poller does not
+    assert len(local.gets) == n
+
+
+class DownAgent:
+    via = "Tailscale"
+
+    def get(self, path, timeout=4):
+        raise OSError("down")
+
+    def post(self, path, timeout=6):
+        raise OSError("down")
+
+
+def test_all_message_marks_a_computer_that_stops_answering(tmp_path):
+    br, _ = two_pc_bridge(tmp_path)
+    br.pcs[1]["agent"].routes["/api/quotas"] = {"providers": []}
+    br.set_ok(0, True)
+    br.pcs[0]["sum"] = b.summarize_state(STATE)
+    br.poll_pc(1)
+    row = br.msg_all(force=True)["l"][1]
+    assert row["ok"] == 1 and row["c"] == round(12.5) and row["r"] == round(3 * 100 / 16) and row["cl"] is None
+    br.pcs[1]["agent"] = DownAgent()
+    br.poll_pc(1)
+    assert br.pcs[1]["ok"] is False
+    assert br.msg_all(force=True)["l"][1] == {"ok": 0}
+
+
+def test_all_needs_two_computers(tmp_path):
+    one = make_bridge({"/api/state": STATE}, computers=str(tmp_path / "none.json"))
+    assert one.msg_all(force=True) is None
